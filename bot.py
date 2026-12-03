@@ -128,7 +128,7 @@ def save_support_message(
     now_dt = datetime.now(timezone.utc)
     doc = {
         "user_id": int(user_id),
-        "sender": sender,  # "user" or "admin"
+        "sender": sender,
         "text": text or "",
         "msg_type": msg_type,
         "file_id": file_id,
@@ -205,7 +205,7 @@ def run_on_bot_loop(coro, timeout=20):
     return fut.result(timeout=timeout)
 
 
-def serialize_chat_msg(m, user_doc):
+def serialize_chat_msg(m):
     dt = m.get("created_at")
     time_str = dt.astimezone(timezone.utc).strftime("%H:%M") if isinstance(dt, datetime) else ""
     msg_type = m.get("msg_type", "text")
@@ -295,7 +295,7 @@ def api_get_messages(admin_user, user_id: int):
     u_doc = users_collection.find_one({"user_id": user_id}) or {}
     msgs_cursor = support_messages_collection.find({"user_id": user_id}).sort("created_at", 1)
 
-    messages = [serialize_chat_msg(m, u_doc) for m in msgs_cursor]
+    messages = [serialize_chat_msg(m) for m in msgs_cursor]
 
     return jsonify({
         "ok": True,
@@ -384,8 +384,7 @@ def api_send_message(admin_user):
         msg_type="text",
         tg_msg_id=sent.message_id if sent else None,
     )
-    u_doc = users_collection.find_one({"user_id": user_id}) or {}
-    return jsonify({"ok": True, "message": serialize_chat_msg(saved, u_doc)})
+    return jsonify({"ok": True, "message": serialize_chat_msg(saved)})
 
 
 @app.route("/api/send-media", methods=["POST"])
@@ -488,8 +487,7 @@ def api_send_media(admin_user):
         mime_type=mime_type,
         tg_msg_id=sent.message_id if sent else None,
     )
-    u_doc = users_collection.find_one({"user_id": user_id}) or {}
-    return jsonify({"ok": True, "message": serialize_chat_msg(saved, u_doc)})
+    return jsonify({"ok": True, "message": serialize_chat_msg(saved)})
 
 
 def run_flask():
@@ -1034,8 +1032,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             "Format mein message bhejey:\n\n"
             "`Button 1 : AGENT CHANNEL - https://t.me/+aO4PoFUq5gU4YmNl | icon : 5418063924933173277 | style : success`\n\n"
             "`Button 2 : VKADDAGENCY - https://t.me/+rQ8jUMlvyZozNmE1 | icon : 4990182601252668309 | style : primary`\n\n"
-            "`Target: Video`\n\n"
-            "*(Style Options: `primary` (Blue), `success` (Green), `danger` (Red))*"
+            "`Target: Video`"
         )
         await query.edit_message_text(instr, parse_mode="Markdown")
 

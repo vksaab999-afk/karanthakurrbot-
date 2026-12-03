@@ -14,15 +14,15 @@
       --gold: #E5B84B;
       --gold-light: #FCE8A6;
       --cream: #FBF4E6;
-      --wall: #F5E8CE;
-      --in-bg: #FFFFFF;
-      --out-bg: #FFF1CC;
-      --ink: #23120B;
-      --muted: #6E5443;
+      --wall: #FAF3E3;
+      --ink: #22130C;
+      --muted: #6C5546;
       --badge: #C81D25;
-      --line: #E6D2AE;
+      --line: #E7D6B7;
+      --admin-accent: #7A1116;
+      --user-accent: #D97706;
     }
-    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Apple Color Emoji", "Segoe UI Emoji", sans-serif; }
     body { background: var(--cream); color: var(--ink); height: 100vh; overflow: hidden; display: flex; flex-direction: column; }
     .screen { display: none; flex-direction: column; height: 100vh; width: 100%; }
     .screen.active { display: flex; }
@@ -56,7 +56,7 @@
     }
     .title-box { flex: 1; min-width: 0; }
     .title { font-size: 14.5px; font-weight: 700; color: #FFF7DC; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .subtitle { font-size: 11px; font-weight: 600; color: var(--gold); letter-spacing: 0.5px; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .subtitle { font-size: 11px; font-weight: 600; color: var(--gold); letter-spacing: 0.4px; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .btn-icon {
       width: 34px; height: 34px; border-radius: 50%; border: 1px solid rgba(229,184,75,0.5);
       background: rgba(255,247,220,0.12); color: var(--gold-light); font-size: 16px; cursor: pointer; flex-shrink: 0;
@@ -96,95 +96,111 @@
     .empty { text-align: center; padding: 48px 20px; color: var(--muted); font-size: 13.5px; }
 
     .back { background: none; border: none; color: var(--gold-light); font-size: 20px; cursor: pointer; padding: 4px 6px; }
-    .messages {
-      flex: 1; overflow-y: auto; padding: 10px 12px; background: var(--wall);
-      display: flex; flex-direction: column; gap: 6px;
-    }
-    .msg-wrap { display: flex; width: 100%; }
-    .msg-wrap.user { justify-content: flex-start; }
-    .msg-wrap.admin { justify-content: flex-end; }
 
-    .bubble {
-      width: fit-content;
-      min-width: 68px;
-      max-width: 78%;
-      padding: 6px 9px 5px 9px;
-      border-radius: 9px;
-      font-size: 13.5px;
-      line-height: 1.35;
-      white-space: pre-wrap;
-      word-break: break-word;
-      box-shadow: 0 1px 1.5px rgba(35,18,11,0.14);
+    /* Clean Normal Stream (No Heavy Boxes) */
+    .messages {
+      flex: 1; overflow-y: auto; padding: 8px 12px; background: var(--wall);
+      display: flex; flex-direction: column;
+    }
+    .msg-row {
+      padding: 7px 0;
+      border-bottom: 1px solid rgba(108, 85, 70, 0.12);
       cursor: pointer;
     }
-    .msg-wrap.user .bubble {
-      background: var(--in-bg);
-      border-top-left-radius: 2px;
-      border-left: 2.5px solid var(--saffron);
+    .msg-row:last-child { border-bottom: none; }
+    .msg-row:active { background: rgba(229, 184, 75, 0.14); }
+    .msg-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      margin-bottom: 2px;
     }
-    .msg-wrap.admin .bubble {
-      background: var(--out-bg);
-      border-top-right-radius: 2px;
-      border: 1px solid rgba(229,184,75,0.75);
-    }
+    .who { font-size: 12px; font-weight: 700; }
+    .who.user { color: var(--user-accent); }
+    .who.admin { color: var(--admin-accent); }
+    .msg-meta { font-size: 10.5px; color: var(--muted); flex-shrink: 0; }
+    .ticks { color: #1D70B8; font-weight: 700; margin-left: 2px; }
 
-    .who { font-size: 11px; font-weight: 700; color: var(--crimson-mid); margin-bottom: 2px; }
-    .quote {
-      background: rgba(122,17,22,0.07);
-      border-left: 3px solid var(--crimson-bright);
-      border-radius: 4px;
-      padding: 4px 7px;
-      margin-bottom: 4px;
-      font-size: 11.5px;
+    .quote-line {
+      border-left: 2.5px solid var(--crimson-bright);
+      padding-left: 7px;
+      margin: 2px 0 4px 0;
+      font-size: 12px;
       color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .msg-text {
+      font-size: 14px;
+      line-height: 1.4;
+      color: var(--ink);
+      white-space: pre-wrap;
+      word-break: break-word;
     }
     .media-img {
       display: block;
-      max-width: 220px;
+      max-width: 240px;
       max-height: 240px;
       border-radius: 6px;
-      margin-bottom: 4px;
+      margin: 4px 0;
       object-fit: cover;
     }
     .media-vid {
       display: block;
-      max-width: 230px;
+      max-width: 250px;
       max-height: 240px;
       border-radius: 6px;
-      margin-bottom: 4px;
+      margin: 4px 0;
       background: #000;
     }
     .media-aud {
       display: block;
-      width: 215px;
+      width: 230px;
       height: 34px;
-      margin-bottom: 4px;
+      margin: 4px 0;
     }
     .media-doc {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 5px 8px;
-      border-radius: 6px;
-      background: rgba(122,17,22,0.06);
-      font-size: 12.5px;
+      display: inline-block;
+      margin: 4px 0;
+      font-size: 13px;
       font-weight: 600;
-      margin-bottom: 3px;
+      color: var(--crimson-mid);
+      text-decoration: underline;
     }
-    .foot {
-      display: flex;
-      justify-content: flex-end;
+
+    /* Caption Bar when Media Selected */
+    .caption-bar {
+      display: none;
       align-items: center;
-      gap: 3px;
-      margin-top: 2px;
-      font-size: 10px;
-      color: var(--muted);
+      gap: 8px;
+      background: #FFF8E7;
+      border-top: 1px solid var(--line);
+      padding: 6px 10px;
+      flex-shrink: 0;
     }
-    .ticks { color: #1D70B8; font-weight: 700; }
+    .caption-bar.show { display: flex; }
+    .caption-tag {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--crimson-mid);
+      white-space: nowrap;
+    }
+    .caption-input {
+      flex: 1;
+      border: 1px solid var(--line);
+      background: #FFF;
+      border-radius: 14px;
+      padding: 6px 10px;
+      font-size: 13px;
+      color: var(--ink);
+      outline: none;
+    }
 
     .reply-bar {
       display: none; align-items: center; justify-content: space-between; gap: 10px;
-      background: #FFF8E7; border-top: 1px solid var(--gold); border-left: 4px solid var(--crimson-bright);
+      background: #FFF8E7; border-top: 1px solid var(--gold); border-left: 3px solid var(--crimson-bright);
       padding: 6px 12px; flex-shrink: 0;
     }
     .reply-bar.show { display: flex; }
@@ -259,6 +275,12 @@
 
     <div id="msgs" class="messages"></div>
 
+    <div id="captionBar" class="caption-bar">
+      <span id="captionTag" class="caption-tag">📷 Photo</span>
+      <input id="captionInput" class="caption-input" type="text" placeholder="Add caption..." />
+      <button class="x-btn" onclick="cancelMedia()">✕</button>
+    </div>
+
     <div id="replyBar" class="reply-bar">
       <div style="min-width:0;flex:1;">
         <div id="replyLbl" class="reply-lbl">Reply</div>
@@ -293,7 +315,8 @@
     let chats = [];
     let currentUser = null;
     let quoteItem = null;
-    let pendingKind = "auto";
+    let stagedFile = null;
+    let stagedKind = "auto";
     let timer = null;
     let mediaRecorder = null;
     let audioChunks = [];
@@ -317,7 +340,7 @@
     }
 
     function chooseFile(kind, accept) {
-      pendingKind = kind;
+      stagedKind = kind;
       document.getElementById("attachMenu").classList.remove("show");
       const picker = document.getElementById("filePicker");
       picker.accept = accept;
@@ -325,13 +348,21 @@
       picker.click();
     }
 
-    async function onFilePicked(ev) {
+    function onFilePicked(ev) {
       const file = ev.target.files && ev.target.files[0];
       if (!file || !currentUser) return;
-      const cap = (document.getElementById("box").value || "").trim();
-      await uploadMediaFile(file, pendingKind, cap);
-      document.getElementById("box").value = "";
-      document.getElementById("box").style.height = "auto";
+      stagedFile = file;
+      const labels = { photo: "📷 Photo", video: "🎥 Video", audio: "🎵 Audio", document: "📎 Doc" };
+      document.getElementById("captionTag").textContent = `${labels[stagedKind] || "📎 File"}: ${file.name}`;
+      document.getElementById("captionInput").value = "";
+      document.getElementById("captionBar").classList.add("show");
+      document.getElementById("captionInput").focus();
+    }
+
+    function cancelMedia() {
+      stagedFile = null;
+      document.getElementById("captionInput").value = "";
+      document.getElementById("captionBar").classList.remove("show");
     }
 
     async function toggleRecord() {
@@ -382,6 +413,7 @@
         });
         const d = await r.json();
         if (d.ok) {
+          cancelMedia();
           clearReply();
           await fetchMsgs();
           const area = document.getElementById("msgs");
@@ -428,6 +460,7 @@
     async function openChat(uid, name, username) {
       currentUser = { user_id: uid, name, username };
       clearReply();
+      cancelMedia();
       document.getElementById("attachMenu").classList.remove("show");
       document.getElementById("peerName").textContent = name;
       document.getElementById("peerSub").textContent = username ? `${username} · ${uid}` : String(uid);
@@ -442,6 +475,7 @@
       clearInterval(timer);
       currentUser = null;
       clearReply();
+      cancelMedia();
       document.getElementById("attachMenu").classList.remove("show");
       document.getElementById("chatView").classList.remove("active");
       document.getElementById("listView").classList.add("active");
@@ -479,12 +513,13 @@
 
       area.innerHTML = msgs.map(m => {
         const admin = m.sender === "admin";
+        const senderName = admin ? "You" : (currentUser ? currentUser.name : "User");
         const qHtml = m.reply_to && m.reply_to.text
-          ? `<div class="quote"><strong>${m.reply_to.sender === "admin" ? "You" : esc(currentUser ? currentUser.name : "User")}:</strong> ${esc(m.reply_to.text)}</div>`
+          ? `<div class="quote-line">↳ <strong>${m.reply_to.sender === "admin" ? "You" : esc(currentUser ? currentUser.name : "User")}:</strong> ${esc(m.reply_to.text)}</div>`
           : "";
         const mediaHtml = renderMediaBlock(m);
-        const showCaption = m.text && !(m.msg_type === "document" && m.has_media && !m.text.includes(" "));
-        const bodyHtml = showCaption ? `<div>${esc(m.text)}</div>` : (!m.has_media ? `<div>${esc(m.text)}</div>` : "");
+        const showText = m.text && !(m.msg_type === "document" && m.has_media && !m.text.includes(" "));
+        const textHtml = showText ? `<div class="msg-text">${esc(m.text)}</div>` : (!m.has_media ? `<div class="msg-text">${esc(m.text)}</div>` : "");
         const qPayload = esc(JSON.stringify({
           id: m.id,
           tg_msg_id: m.tg_msg_id || null,
@@ -493,14 +528,14 @@
         }));
 
         return `
-          <div class="msg-wrap ${admin ? "admin" : "user"}">
-            <div class="bubble" onclick='pickQuote(${qPayload})'>
-              ${!admin ? `<div class="who">${esc(currentUser ? currentUser.name : "User")}</div>` : ""}
-              ${qHtml}
-              ${mediaHtml}
-              ${bodyHtml}
-              <div class="foot"><span>${esc(m.time)}</span>${admin ? '<span class="ticks">✓✓</span>' : ""}</div>
+          <div class="msg-row" onclick='pickQuote(${qPayload})'>
+            <div class="msg-head">
+              <span class="who ${admin ? "admin" : "user"}">${esc(senderName)}</span>
+              <span class="msg-meta">${esc(m.time)}${admin ? '<span class="ticks">✓✓</span>' : ""}</span>
             </div>
+            ${qHtml}
+            ${mediaHtml}
+            ${textHtml}
           </div>
         `;
       }).join("");
@@ -527,6 +562,14 @@
 
     async function sendMsg() {
       if (!currentUser) return;
+      if (stagedFile) {
+        const cap = (document.getElementById("captionInput").value || document.getElementById("box").value || "").trim();
+        await uploadMediaFile(stagedFile, stagedKind, cap);
+        document.getElementById("box").value = "";
+        document.getElementById("box").style.height = "auto";
+        return;
+      }
+
       const box = document.getElementById("box");
       const btn = document.getElementById("sendBtn");
       const text = (box.value || "").trim();
@@ -544,7 +587,8 @@
           box.style.height = "auto";
           clearReply();
           await fetchMsgs();
-          document.getElementById("msgs").scrollTop = document.getElementById("msgs").scrollHeight;
+          const area = document.getElementById("msgs");
+          area.scrollTop = area.scrollHeight;
         }
       } finally { btn.disabled = false; }
     }

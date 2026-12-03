@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
@@ -10,7 +11,7 @@ from functools import wraps
 from threading import Thread
 from urllib.parse import parse_qsl
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, request, send_file
 from pymongo import MongoClient
 from telegram import (
     BotCommand,
@@ -85,13 +86,54 @@ mappings_collection.create_index("created_at", expireAfterSeconds=604800)
 support_messages_collection.create_index([("user_id", 1), ("created_at", 1)])
 
 
-def save_support_message(user_id: int, sender: str, text: str, reply_to=None, msg_type: str = "text"):
+def extract_media_meta(msg):
+    if msg.photo:
+        return "photo", msg.photo[-1].file_id, "image/jpeg", msg.caption or ""
+    if msg.video:
+        return "video", msg.video.file_id, msg.video.mime_type or "video/mp4", msg.caption or ""
+    if msg.voice:
+        return "voice", msg.voice.file_id, msg.voice.mime_type or "audio/ogg", msg.caption or ""
+    if msg.audio:
+        return "audio", msg.audio.file_id, msg.audio.mime_type or "audio/mpeg", msg.caption or ""
+    if msg.document:
+        doc_name = msg.document.file_name or "Document"
+        cap = msg.caption if msg.caption else doc_name
+        return "document", msg.document.file_id, msg.document.mime_type or "application/octet-stream", cap
+    return "text", None, None, msg.text or ""
+
+
+def preview_label(msg_type: str, text: str) -> str:
+    if text:
+        return text
+    labels = {
+        "photo": "📷 Photo",
+        "video": "🎥 Video",
+        "audio": "🎵 Audio",
+        "voice": "🎤 Voice message",
+        "document": "📎 Document",
+    }
+    return labels.get(msg_type, "Message")
+
+
+def save_support_message(
+    user_id: int,
+    sender: str,
+    text: str,
+    reply_to=None,
+    msg_type: str = "text",
+    file_id: str = None,
+    mime_type: str = None,
+    tg_msg_id: int = None,
+):
     now_dt = datetime.now(timezone.utc)
     doc = {
         "user_id": int(user_id),
         "sender": sender,  # "user" or "admin"
         "text": text or "",
         "msg_type": msg_type,
+        "file_id": file_id,
+        "mime_type": mime_type,
+        "tg_msg_id": tg_msg_id,
         "reply_to": reply_to,
         "created_at": now_dt,
     }
@@ -99,7 +141,7 @@ def save_support_message(user_id: int, sender: str, text: str, reply_to=None, ms
     doc["_id"] = str(res.inserted_id)
 
     update_fields = {
-        "last_message": text or f"[{msg_type}]",
+        "last_message": preview_label(msg_type, text),
         "last_message_at": now_dt,
     }
     if sender == "user":
@@ -148,12 +190,37 @@ def verify_telegram_webapp_data(init_data: str):
 def admin_api_required(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        init_data = request.headers.get("X-Telegram-Init-Data", "")
+        init_data = request.headers.get("X-Telegram-Init-Data", "") or request.args.get("init_data", "")
         admin_user = verify_telegram_webapp_data(init_data)
         if not admin_user:
             return jsonify({"ok": False, "error": "Unauthorized"}), 401
         return fn(admin_user, *args, **kwargs)
     return wrapper
+
+
+def run_on_bot_loop(coro, timeout=20):
+    if not bot_app or not bot_loop:
+        raise RuntimeError("Bot loop not ready")
+    fut = asyncio.run_coroutine_threadsafe(coro, bot_loop)
+    return fut.result(timeout=timeout)
+
+
+def serialize_chat_msg(m, user_doc):
+    dt = m.get("created_at")
+    time_str = dt.astimezone(timezone.utc).strftime("%H:%M") if isinstance(dt, datetime) else ""
+    msg_type = m.get("msg_type", "text")
+    has_media = bool(m.get("file_id"))
+    return {
+        "id": str(m.get("_id")),
+        "sender": m.get("sender", "user"),
+        "msg_type": msg_type,
+        "text": m.get("text", ""),
+        "has_media": has_media,
+        "media_url": f"/api/media/{m.get('_id')}" if has_media else None,
+        "tg_msg_id": m.get("tg_msg_id"),
+        "time": time_str,
+        "reply_to": m.get("reply_to"),
+    }
 
 
 # ------------------------------------------------------------------
@@ -190,10 +257,9 @@ def api_get_chats(admin_user):
         last_text = u.get("last_message")
         last_dt = u.get("last_message_at")
         if last_msg_doc:
-            last_text = last_msg_doc.get("text") or f"[{last_msg_doc.get('msg_type', 'message')}]"
+            last_text = preview_label(last_msg_doc.get("msg_type", "text"), last_msg_doc.get("text", ""))
             last_dt = last_msg_doc.get("created_at")
 
-        # Only show users who have sent a message or have a saved chat message
         if not last_msg_doc and not last_text:
             continue
 
@@ -229,17 +295,7 @@ def api_get_messages(admin_user, user_id: int):
     u_doc = users_collection.find_one({"user_id": user_id}) or {}
     msgs_cursor = support_messages_collection.find({"user_id": user_id}).sort("created_at", 1)
 
-    messages = []
-    for m in msgs_cursor:
-        dt = m.get("created_at")
-        time_str = dt.astimezone(timezone.utc).strftime("%H:%M") if isinstance(dt, datetime) else ""
-        messages.append({
-            "id": str(m.get("_id")),
-            "sender": m.get("sender", "user"),
-            "text": m.get("text", ""),
-            "time": time_str,
-            "reply_to": m.get("reply_to"),
-        })
+    messages = [serialize_chat_msg(m, u_doc) for m in msgs_cursor]
 
     return jsonify({
         "ok": True,
@@ -252,36 +308,70 @@ def api_get_messages(admin_user, user_id: int):
     })
 
 
+@app.route("/api/media/<msg_id>", methods=["GET"])
+@admin_api_required
+def api_get_media(admin_user, msg_id: str):
+    from bson import ObjectId
+
+    try:
+        doc = support_messages_collection.find_one({"_id": ObjectId(msg_id)})
+    except Exception:
+        doc = None
+
+    if not doc or not doc.get("file_id"):
+        return jsonify({"ok": False, "error": "Media not found"}), 404
+
+    file_id = doc["file_id"]
+    mime_type = doc.get("mime_type") or "application/octet-stream"
+
+    async def _download():
+        tg_file = await bot_app.bot.get_file(file_id)
+        buf = io.BytesIO()
+        await tg_file.download_to_memory(out=buf)
+        buf.seek(0)
+        return buf
+
+    try:
+        buf = run_on_bot_loop(_download(), timeout=25)
+        return send_file(buf, mimetype=mime_type, as_attachment=False)
+    except Exception as e:
+        logger.error(f"Media download error for {msg_id}: {e}")
+        return jsonify({"ok": False, "error": "Failed to fetch media"}), 500
+
+
 @app.route("/api/send", methods=["POST"])
 @admin_api_required
 def api_send_message(admin_user):
     data = request.get_json(silent=True) or {}
-    user_id = data.get("user_id")
     text = (data.get("text") or "").strip()
     reply_to = data.get("reply_to")
-
-    if not user_id or not text:
-        return jsonify({"ok": False, "error": "user_id and text required"}), 400
-
     try:
-        user_id = int(user_id)
-    except ValueError:
+        user_id = int(data.get("user_id"))
+    except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "Invalid user_id"}), 400
 
-    if not bot_app or not bot_loop:
-        return jsonify({"ok": False, "error": "Bot loop not ready"}), 503
+    if not text:
+        return jsonify({"ok": False, "error": "Empty text"}), 400
 
-    outbound_text = text
-    if reply_to and reply_to.get("text"):
-        quoted_preview = str(reply_to["text"]).replace("\n", " ")[:90]
-        outbound_text = f"❝ {quoted_preview} ❞\n\n{text}"
+    reply_tg_id = None
+    if isinstance(reply_to, dict) and reply_to.get("tg_msg_id"):
+        try:
+            reply_tg_id = int(reply_to["tg_msg_id"])
+        except (TypeError, ValueError):
+            reply_tg_id = None
 
     async def _send():
-        await bot_app.bot.send_message(chat_id=user_id, text=outbound_text)
+        try:
+            return await bot_app.bot.send_message(
+                chat_id=user_id,
+                text=text,
+                reply_to_message_id=reply_tg_id if reply_tg_id else None,
+            )
+        except BadRequest:
+            return await bot_app.bot.send_message(chat_id=user_id, text=text)
 
     try:
-        fut = asyncio.run_coroutine_threadsafe(_send(), bot_loop)
-        fut.result(timeout=15)
+        sent = run_on_bot_loop(_send(), timeout=15)
     except Exception as e:
         logger.error(f"Failed to deliver Mini App reply to {user_id}: {e}")
         return jsonify({"ok": False, "error": "Telegram delivery failed"}), 500
@@ -292,18 +382,114 @@ def api_send_message(admin_user):
         text=text,
         reply_to=reply_to if reply_to else None,
         msg_type="text",
+        tg_msg_id=sent.message_id if sent else None,
     )
+    u_doc = users_collection.find_one({"user_id": user_id}) or {}
+    return jsonify({"ok": True, "message": serialize_chat_msg(saved, u_doc)})
 
-    return jsonify({
-        "ok": True,
-        "message": {
-            "id": saved["_id"],
-            "sender": "admin",
-            "text": saved["text"],
-            "time": saved["created_at"].astimezone(timezone.utc).strftime("%H:%M"),
-            "reply_to": saved["reply_to"],
-        },
-    })
+
+@app.route("/api/send-media", methods=["POST"])
+@admin_api_required
+def api_send_media(admin_user):
+    try:
+        user_id = int(request.form.get("user_id", 0))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Invalid user_id"}), 400
+
+    caption = (request.form.get("caption") or "").strip()
+    kind = (request.form.get("kind") or "auto").strip().lower()
+    reply_raw = request.form.get("reply_to")
+    reply_to = json.loads(reply_raw) if reply_raw else None
+
+    reply_tg_id = None
+    if isinstance(reply_to, dict) and reply_to.get("tg_msg_id"):
+        try:
+            reply_tg_id = int(reply_to["tg_msg_id"])
+        except (TypeError, ValueError):
+            reply_tg_id = None
+
+    upload = request.files.get("file")
+    if not user_id or not upload:
+        return jsonify({"ok": False, "error": "user_id and file required"}), 400
+
+    raw_bytes = upload.read()
+    filename = upload.filename or "file"
+    mime_type = upload.mimetype or "application/octet-stream"
+
+    if kind == "auto":
+        if mime_type.startswith("image/"):
+            kind = "photo"
+        elif mime_type.startswith("video/"):
+            kind = "video"
+        elif mime_type.startswith("audio/"):
+            kind = "audio"
+        else:
+            kind = "document"
+
+    async def _send_media():
+        bio = io.BytesIO(raw_bytes)
+        bio.name = filename
+        kwargs = {
+            "chat_id": user_id,
+            "caption": caption or None,
+        }
+        if reply_tg_id:
+            kwargs["reply_to_message_id"] = reply_tg_id
+
+        try:
+            if kind == "photo":
+                return await bot_app.bot.send_photo(photo=bio, **kwargs)
+            if kind == "video":
+                return await bot_app.bot.send_video(video=bio, **kwargs)
+            if kind == "voice":
+                return await bot_app.bot.send_voice(voice=bio, **kwargs)
+            if kind == "audio":
+                return await bot_app.bot.send_audio(audio=bio, **kwargs)
+            return await bot_app.bot.send_document(document=bio, **kwargs)
+        except BadRequest:
+            kwargs.pop("reply_to_message_id", None)
+            bio.seek(0)
+            if kind == "photo":
+                return await bot_app.bot.send_photo(photo=bio, **kwargs)
+            if kind == "video":
+                return await bot_app.bot.send_video(video=bio, **kwargs)
+            if kind == "voice":
+                return await bot_app.bot.send_voice(voice=bio, **kwargs)
+            if kind == "audio":
+                return await bot_app.bot.send_audio(audio=bio, **kwargs)
+            return await bot_app.bot.send_document(document=bio, **kwargs)
+
+    try:
+        sent = run_on_bot_loop(_send_media(), timeout=30)
+    except Exception as e:
+        logger.error(f"Media send error to {user_id}: {e}")
+        return jsonify({"ok": False, "error": "Telegram media delivery failed"}), 500
+
+    saved_file_id = None
+    if sent:
+        if sent.photo:
+            saved_file_id = sent.photo[-1].file_id
+        elif sent.video:
+            saved_file_id = sent.video.file_id
+        elif sent.voice:
+            saved_file_id = sent.voice.file_id
+        elif sent.audio:
+            saved_file_id = sent.audio.file_id
+        elif sent.document:
+            saved_file_id = sent.document.file_id
+
+    saved = save_support_message(
+        user_id=user_id,
+        sender="admin",
+        text=caption or (filename if kind == "document" else ""),
+        reply_to=reply_to,
+        msg_type=kind,
+        file_id=saved_file_id,
+        mime_type=mime_type,
+        tg_msg_id=sent.message_id if sent else None,
+    )
+    u_doc = users_collection.find_one({"user_id": user_id}) or {}
+    return jsonify({"ok": True, "message": serialize_chat_msg(saved, u_doc)})
 
 
 def run_flask():
@@ -750,26 +936,26 @@ async def track_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # Join Request Handler
 # ------------------------------------------------------------------
 async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    request = update.chat_join_request
-    if not request:
+    request_obj = update.chat_join_request
+    if not request_obj:
         return
 
-    chat_id = request.chat.id
+    chat_id = request_obj.chat.id
     ch_doc = channels_collection.find_one({"chat_id": chat_id})
 
     auto_accept = ch_doc.get("auto_accept_enabled", True) if ch_doc else True
     if auto_accept:
         try:
-            await request.approve()
-            logger.info(f"✅ Approved join request for {request.from_user.id} in {request.chat.title}")
+            await request_obj.approve()
+            logger.info(f"✅ Approved join request for {request_obj.from_user.id} in {request_obj.chat.title}")
         except Exception as e:
             logger.error(f"Failed to approve join request in {chat_id}: {e}")
 
     if ch_doc and not ch_doc.get("welcome_enabled", True):
-        logger.info(f"🚫 Auto-welcome disabled for channel {request.chat.title} ({chat_id})")
+        logger.info(f"🚫 Auto-welcome disabled for channel {request_obj.chat.title} ({chat_id})")
         return
 
-    user = request.from_user
+    user = request_obj.from_user
     settings = get_welcome_settings()
     user_first_name = user.first_name or "User"
 
@@ -800,7 +986,7 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
             except Exception as e:
                 logger.error(f"Error sending video to {user.id}: {e}")
 
-    logger.info(f"✅ Auto-welcome delivered to {user.first_name} ({user.id}) for channel {request.chat.title}")
+    logger.info(f"✅ Auto-welcome delivered to {user.first_name} ({user.id}) for channel {request_obj.chat.title}")
 
 
 # ------------------------------------------------------------------
@@ -1305,7 +1491,6 @@ async def process_media_group_buffer(media_group_id, context):
 
     first_msg = msg_list[0]
     user = first_msg.from_user
-    chat = first_msg.chat
 
     if user.id in ADMIN_USER_IDS and admin_states.get(user.id) == "awaiting_start_msgs_setup":
         album_items = []
@@ -1351,8 +1536,17 @@ async def process_media_group_buffer(media_group_id, context):
             {"$set": {"user_id": user.id, "first_name": user.first_name, "username": user.username}},
             upsert=True,
         )
-        caption_txt = first_msg.caption or "[Album]"
-        save_support_message(user.id, "user", caption_txt, msg_type="album")
+        for m in msg_list:
+            m_type, f_id, mime, cap = extract_media_meta(m)
+            save_support_message(
+                user_id=user.id,
+                sender="user",
+                text=cap,
+                msg_type=m_type,
+                file_id=f_id,
+                mime_type=mime,
+                tg_msg_id=m.message_id,
+            )
         return
 
     if user.id in ADMIN_USER_IDS:
@@ -1578,7 +1772,7 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
                 await message.reply_text("⚠️ Buttons format galat tha! Kripya exact format me bhejey.")
             return
 
-    # MESSAGE FROM NORMAL USER -> SAVE TO MINI APP DB (NO FORUM GROUP)
+    # MESSAGE FROM NORMAL USER -> SAVE TEXT & MEDIA TO MINI APP DB
     if user.id not in ADMIN_USER_IDS:
         users_collection.update_one(
             {"user_id": user.id},
@@ -1586,16 +1780,26 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             upsert=True,
         )
 
-        msg_content = message.text or message.caption or ("Photo" if message.photo else "Media")
+        msg_type, file_id, mime_type, msg_content = extract_media_meta(message)
         quote_obj = None
         if message.reply_to_message:
             q_txt = message.reply_to_message.text or message.reply_to_message.caption or "Message"
             quote_obj = {
                 "id": str(message.reply_to_message.message_id),
+                "tg_msg_id": message.reply_to_message.message_id,
                 "text": q_txt[:120],
                 "sender": "admin" if message.reply_to_message.from_user and message.reply_to_message.from_user.id in ADMIN_USER_IDS else "user",
             }
-        save_support_message(user.id, "user", msg_content, reply_to=quote_obj, msg_type="text" if message.text else "media")
+        save_support_message(
+            user_id=user.id,
+            sender="user",
+            text=msg_content,
+            reply_to=quote_obj,
+            msg_type=msg_type,
+            file_id=file_id,
+            mime_type=mime_type,
+            tg_msg_id=message.message_id,
+        )
         return
 
     # NORMAL DIRECT BROADCAST/PREDICTION FLOW

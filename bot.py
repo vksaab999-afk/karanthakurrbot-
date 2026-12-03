@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from functools import wraps
 from threading import Thread
 from urllib.parse import parse_qsl
+from zoneinfo import ZoneInfo
 
 from flask import Flask, jsonify, render_template, request, send_file
 from pymongo import MongoClient
@@ -60,6 +61,8 @@ if not TOKEN or not MONGO_URI:
     logger.error("BOT_TOKEN ya MONGO_URI missing hai Environment Variables me!")
 
 ADMIN_USER_IDS = [5785924075]
+IST_TZ = ZoneInfo("Asia/Kolkata")
+
 admin_modes = {}
 admin_states = {}
 pending_broadcast_messages = {}
@@ -86,7 +89,18 @@ mappings_collection.create_index("created_at", expireAfterSeconds=604800)
 support_messages_collection.create_index([("user_id", 1), ("created_at", 1)])
 
 
+def format_12h_time(dt):
+    if not isinstance(dt, datetime):
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(IST_TZ).strftime("%I:%M %p")
+
+
 def extract_media_meta(msg):
+    if msg.sticker:
+        st_emoji = msg.sticker.emoji or "✨"
+        return "sticker", msg.sticker.file_id, "image/webp", st_emoji
     if msg.photo:
         return "photo", msg.photo[-1].file_id, "image/jpeg", msg.caption or ""
     if msg.video:
@@ -106,6 +120,7 @@ def preview_label(msg_type: str, text: str) -> str:
     if text:
         return text
     labels = {
+        "sticker": "✨ Sticker",
         "photo": "📷 Photo",
         "video": "🎥 Video",
         "audio": "🎵 Audio",
@@ -113,6 +128,36 @@ def preview_label(msg_type: str, text: str) -> str:
         "document": "📎 Document",
     }
     return labels.get(msg_type, "Message")
+
+
+def serialize_entities(entities):
+    if not entities:
+        return None
+    res = []
+    for e in entities:
+        res.append({
+            "type": e.type,
+            "offset": e.offset,
+            "length": e.length,
+            "url": e.url,
+            "custom_emoji_id": e.custom_emoji_id
+        })
+    return res
+
+
+def deserialize_entities(raw_entities):
+    if not raw_entities:
+        return None
+    res = []
+    for e in raw_entities:
+        res.append(MessageEntity(
+            type=e["type"],
+            offset=e["offset"],
+            length=e["length"],
+            url=e.get("url"),
+            custom_emoji_id=e.get("custom_emoji_id")
+        ))
+    return res
 
 
 def save_support_message(
@@ -124,8 +169,12 @@ def save_support_message(
     file_id: str = None,
     mime_type: str = None,
     tg_msg_id: int = None,
+    entities=None,
 ):
     now_dt = datetime.now(timezone.utc)
+    seen_by_admin = sender == "admin"
+    seen_by_user = False
+
     doc = {
         "user_id": int(user_id),
         "sender": sender,
@@ -135,6 +184,9 @@ def save_support_message(
         "mime_type": mime_type,
         "tg_msg_id": tg_msg_id,
         "reply_to": reply_to,
+        "entities": entities,
+        "seen_by_admin": seen_by_admin,
+        "seen_by_user": seen_by_user,
         "created_at": now_dt,
     }
     res = support_messages_collection.insert_one(doc)
@@ -145,6 +197,10 @@ def save_support_message(
         "last_message_at": now_dt,
     }
     if sender == "user":
+        support_messages_collection.update_many(
+            {"user_id": int(user_id), "sender": "admin", "seen_by_user": {"$ne": True}},
+            {"$set": {"seen_by_user": True}},
+        )
         users_collection.update_one(
             {"user_id": int(user_id)},
             {"$set": update_fields, "$inc": {"unread_count": 1}},
@@ -206,20 +262,26 @@ def run_on_bot_loop(coro, timeout=20):
 
 
 def serialize_chat_msg(m):
-    dt = m.get("created_at")
-    time_str = dt.astimezone(timezone.utc).strftime("%H:%M") if isinstance(dt, datetime) else ""
     msg_type = m.get("msg_type", "text")
     has_media = bool(m.get("file_id"))
+    sender = m.get("sender", "user")
+    if sender == "admin":
+        seen = bool(m.get("seen_by_user", False))
+    else:
+        seen = bool(m.get("seen_by_admin", False))
+
     return {
         "id": str(m.get("_id")),
-        "sender": m.get("sender", "user"),
+        "sender": sender,
         "msg_type": msg_type,
         "text": m.get("text", ""),
         "has_media": has_media,
         "media_url": f"/api/media/{m.get('_id')}" if has_media else None,
         "tg_msg_id": m.get("tg_msg_id"),
-        "time": time_str,
+        "time": format_12h_time(m.get("created_at")),
+        "seen": seen,
         "reply_to": m.get("reply_to"),
+        "entities": m.get("entities"),
     }
 
 
@@ -268,11 +330,8 @@ def api_get_chats(admin_user):
         if search_q and search_q not in name.lower() and search_q not in username.lower() and search_q not in str(uid):
             continue
 
-        time_str = ""
-        sort_ts = 0.0
-        if isinstance(last_dt, datetime):
-            sort_ts = last_dt.timestamp()
-            time_str = last_dt.astimezone(timezone.utc).strftime("%H:%M")
+        sort_ts = last_dt.timestamp() if isinstance(last_dt, datetime) else 0.0
+        time_str = format_12h_time(last_dt)
 
         chat_items.append({
             "user_id": uid,
@@ -292,9 +351,13 @@ def api_get_chats(admin_user):
 @admin_api_required
 def api_get_messages(admin_user, user_id: int):
     users_collection.update_one({"user_id": user_id}, {"$set": {"unread_count": 0}})
+    support_messages_collection.update_many(
+        {"user_id": user_id, "sender": "user", "seen_by_admin": {"$ne": True}},
+        {"$set": {"seen_by_admin": True}},
+    )
+
     u_doc = users_collection.find_one({"user_id": user_id}) or {}
     msgs_cursor = support_messages_collection.find({"user_id": user_id}).sort("created_at", 1)
-
     messages = [serialize_chat_msg(m) for m in msgs_cursor]
 
     return jsonify({
@@ -345,6 +408,7 @@ def api_send_message(admin_user):
     data = request.get_json(silent=True) or {}
     text = (data.get("text") or "").strip()
     reply_to = data.get("reply_to")
+    custom_emoji_id = (str(data.get("custom_emoji_id") or "").strip()) or None
     try:
         user_id = int(data.get("user_id"))
     except (TypeError, ValueError):
@@ -360,15 +424,27 @@ def api_send_message(admin_user):
         except (TypeError, ValueError):
             reply_tg_id = None
 
+    tg_entities = None
+    if custom_emoji_id:
+        first_char = text[:2] if len(text) >= 2 else text
+        offset = 0
+        length = len(first_char.encode("utf-16-le")) // 2
+        tg_entities = [MessageEntity(type="custom_emoji", offset=offset, length=length, custom_emoji_id=custom_emoji_id)]
+
     async def _send():
         try:
             return await bot_app.bot.send_message(
                 chat_id=user_id,
                 text=text,
+                entities=tg_entities,
                 reply_to_message_id=reply_tg_id if reply_tg_id else None,
             )
         except BadRequest:
-            return await bot_app.bot.send_message(chat_id=user_id, text=text)
+            return await bot_app.bot.send_message(
+                chat_id=user_id,
+                text=text,
+                reply_to_message_id=reply_tg_id if reply_tg_id else None,
+            )
 
     try:
         sent = run_on_bot_loop(_send(), timeout=15)
@@ -382,6 +458,58 @@ def api_send_message(admin_user):
         text=text,
         reply_to=reply_to if reply_to else None,
         msg_type="text",
+        tg_msg_id=sent.message_id if sent else None,
+        entities=serialize_entities(tg_entities),
+    )
+    return jsonify({"ok": True, "message": serialize_chat_msg(saved)})
+
+
+@app.route("/api/send-sticker", methods=["POST"])
+@admin_api_required
+def api_send_sticker(admin_user):
+    data = request.get_json(silent=True) or {}
+    sticker_file_id = (data.get("file_id") or "").strip()
+    emoji_label = (data.get("emoji") or "✨").strip()
+    reply_to = data.get("reply_to")
+    try:
+        user_id = int(data.get("user_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Invalid user_id"}), 400
+
+    if not user_id or not sticker_file_id:
+        return jsonify({"ok": False, "error": "user_id and file_id required"}), 400
+
+    reply_tg_id = None
+    if isinstance(reply_to, dict) and reply_to.get("tg_msg_id"):
+        try:
+            reply_tg_id = int(reply_to["tg_msg_id"])
+        except (TypeError, ValueError):
+            reply_tg_id = None
+
+    async def _send_st():
+        try:
+            return await bot_app.bot.send_sticker(
+                chat_id=user_id,
+                sticker=sticker_file_id,
+                reply_to_message_id=reply_tg_id if reply_tg_id else None,
+            )
+        except BadRequest:
+            return await bot_app.bot.send_sticker(chat_id=user_id, sticker=sticker_file_id)
+
+    try:
+        sent = run_on_bot_loop(_send_st(), timeout=15)
+    except Exception as e:
+        logger.error(f"Failed to send sticker to {user_id}: {e}")
+        return jsonify({"ok": False, "error": "Sticker delivery failed"}), 500
+
+    saved = save_support_message(
+        user_id=user_id,
+        sender="admin",
+        text=emoji_label,
+        reply_to=reply_to,
+        msg_type="sticker",
+        file_id=sticker_file_id,
+        mime_type="image/webp",
         tg_msg_id=sent.message_id if sent else None,
     )
     return jsonify({"ok": True, "message": serialize_chat_msg(saved)})
@@ -612,36 +740,6 @@ def update_welcome_setting(key_dict):
         {"$set": key_dict},
         upsert=True
     )
-
-
-def serialize_entities(entities):
-    if not entities:
-        return None
-    res = []
-    for e in entities:
-        res.append({
-            "type": e.type,
-            "offset": e.offset,
-            "length": e.length,
-            "url": e.url,
-            "custom_emoji_id": e.custom_emoji_id
-        })
-    return res
-
-
-def deserialize_entities(raw_entities):
-    if not raw_entities:
-        return None
-    res = []
-    for e in raw_entities:
-        res.append(MessageEntity(
-            type=e["type"],
-            offset=e["offset"],
-            length=e["length"],
-            url=e.get("url"),
-            custom_emoji_id=e.get("custom_emoji_id")
-        ))
-    return res
 
 
 def build_inline_keyboard(buttons_list):
@@ -1133,6 +1231,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         upsert=True,
     )
 
+    if user.id not in ADMIN_USER_IDS:
+        support_messages_collection.update_many(
+            {"user_id": user.id, "sender": "admin", "seen_by_user": {"$ne": True}},
+            {"$set": {"seen_by_user": True}},
+        )
+
     if user.id in ADMIN_USER_IDS and MINIAPP_URL:
         try:
             await context.bot.set_chat_menu_button(
@@ -1543,6 +1647,7 @@ async def process_media_group_buffer(media_group_id, context):
                 file_id=f_id,
                 mime_type=mime,
                 tg_msg_id=m.message_id,
+                entities=serialize_entities(m.entities or m.caption_entities),
             )
         return
 
@@ -1588,7 +1693,6 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             media_group_buffers[mg_id].append(message)
         return
 
-    # Custom Start Message Setup Mode
     if user.id in ADMIN_USER_IDS and admin_states.get(user.id) == "awaiting_start_msgs_setup":
         if message.text and message.text.strip().lower() == "done":
             admin_states.pop(user.id, None)
@@ -1637,7 +1741,6 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
                 await message.reply_text("📥 Message added to buffer! Aur messages bhejin ya finished hone par **`done`** likhein.", parse_mode="Markdown")
         return
 
-    # Custom Join Request Welcome Setup Mode
     if user.id in ADMIN_USER_IDS and admin_states.get(user.id) == "awaiting_join_msgs_setup":
         if message.text and message.text.strip().lower() == "done":
             admin_states.pop(user.id, None)
@@ -1686,7 +1789,6 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
                 await message.reply_text("📥 Message added to buffer! Aur messages bhejin ya finished hone par **`done`** likhein.", parse_mode="Markdown")
         return
 
-    # Awaiting Setup Buttons
     if user.id in ADMIN_USER_IDS and admin_states.get(user.id) in ["awaiting_start_msg_buttons", "awaiting_join_msg_buttons"]:
         if message.text:
             target_setup_state = admin_states.pop(user.id, None)
@@ -1710,7 +1812,6 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
                 await message.reply_text("⚠️ Buttons format galat tha! Kripya exact format me bhejey.")
             return
 
-    # Broadcast Button Interception
     msg_has_trigger = False
     if message.text and "/iwantaddbutton" in message.text:
         msg_has_trigger = True
@@ -1769,7 +1870,6 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
                 await message.reply_text("⚠️ Buttons format galat tha! Kripya exact format me bhejey.")
             return
 
-    # MESSAGE FROM NORMAL USER -> SAVE TEXT & MEDIA TO MINI APP DB
     if user.id not in ADMIN_USER_IDS:
         users_collection.update_one(
             {"user_id": user.id},
@@ -1796,10 +1896,10 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             file_id=file_id,
             mime_type=mime_type,
             tg_msg_id=message.message_id,
+            entities=serialize_entities(message.entities or message.caption_entities),
         )
         return
 
-    # NORMAL DIRECT BROADCAST/PREDICTION FLOW
     current_mode = admin_modes.get(user.id, "channel")
 
     if current_mode == "channel":

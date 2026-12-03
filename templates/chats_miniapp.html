@@ -84,7 +84,7 @@
     .meta { flex: 1; min-width: 0; }
     .row-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 2px; }
     .name { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .time { font-size: 11px; color: var(--muted); margin-left: 8px; flex-shrink: 0; }
+    .time { font-size: 10.5px; color: var(--muted); margin-left: 8px; flex-shrink: 0; }
     .time.hot { color: var(--crimson-bright); font-weight: 700; }
     .row-bot { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
     .preview { font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
@@ -93,44 +93,53 @@
       min-width: 19px; height: 19px; border-radius: 10px; padding: 0 5px;
       display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
     }
-    .empty { text-align: center; padding: 48px 20px; color: var(--muted); font-size: 13.5px; }
+    .empty { text-center: center; padding: 48px 20px; color: var(--muted); font-size: 13.5px; }
 
     .back { background: none; border: none; color: var(--gold-light); font-size: 20px; cursor: pointer; padding: 4px 6px; }
 
-    /* Clean Normal Stream (No Heavy Boxes) */
     .messages {
       flex: 1; overflow-y: auto; padding: 8px 12px; background: var(--wall);
       display: flex; flex-direction: column;
     }
     .msg-row {
-      padding: 7px 0;
+      padding: 6px 0;
       border-bottom: 1px solid rgba(108, 85, 70, 0.12);
       cursor: pointer;
+      display: flex;
+      flex-direction: column;
     }
     .msg-row:last-child { border-bottom: none; }
     .msg-row:active { background: rgba(229, 184, 75, 0.14); }
+    .msg-row.user { align-items: flex-start; text-align: left; }
+    .msg-row.admin { align-items: flex-end; text-align: right; }
+
+    .msg-inner { max-width: 82%; }
     .msg-head {
       display: flex;
-      justify-content: space-between;
       align-items: baseline;
-      gap: 8px;
+      gap: 6px;
       margin-bottom: 2px;
     }
-    .who { font-size: 12px; font-weight: 700; }
+    .msg-row.admin .msg-head { justify-content: flex-end; }
+    .msg-row.user .msg-head { justify-content: flex-start; }
+
+    .who { font-size: 11.5px; font-weight: 700; }
     .who.user { color: var(--user-accent); }
     .who.admin { color: var(--admin-accent); }
     .msg-meta { font-size: 10.5px; color: var(--muted); flex-shrink: 0; }
-    .ticks { color: #1D70B8; font-weight: 700; margin-left: 2px; }
+    .tick-single { color: var(--muted); font-weight: 700; margin-left: 2px; }
+    .tick-seen { color: #1D70B8; font-weight: 700; margin-left: 2px; }
 
     .quote-line {
       border-left: 2.5px solid var(--crimson-bright);
-      padding-left: 7px;
+      padding: 0 7px;
       margin: 2px 0 4px 0;
-      font-size: 12px;
+      font-size: 11.5px;
       color: var(--muted);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+      text-align: left;
     }
     .msg-text {
       font-size: 14px;
@@ -139,25 +148,30 @@
       white-space: pre-wrap;
       word-break: break-word;
     }
+    .sticker-emoji {
+      font-size: 36px;
+      line-height: 1.2;
+      margin: 2px 0;
+    }
     .media-img {
       display: block;
-      max-width: 240px;
-      max-height: 240px;
+      max-width: 230px;
+      max-height: 230px;
       border-radius: 6px;
       margin: 4px 0;
       object-fit: cover;
     }
     .media-vid {
       display: block;
-      max-width: 250px;
-      max-height: 240px;
+      max-width: 240px;
+      max-height: 230px;
       border-radius: 6px;
       margin: 4px 0;
       background: #000;
     }
     .media-aud {
       display: block;
-      width: 230px;
+      width: 220px;
       height: 34px;
       margin: 4px 0;
     }
@@ -170,7 +184,77 @@
       text-decoration: underline;
     }
 
-    /* Caption Bar when Media Selected */
+    .picker-panel {
+      display: none;
+      background: #FFF9EC;
+      border-top: 1px solid var(--gold);
+      padding: 8px 10px;
+      flex-shrink: 0;
+    }
+    .picker-panel.show { display: block; }
+    .picker-tabs {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--crimson-mid);
+    }
+    .emoji-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+    .emoji-chip {
+      border: 1px solid var(--line);
+      background: #FFF;
+      border-radius: 8px;
+      padding: 4px 7px;
+      font-size: 15px;
+      cursor: pointer;
+    }
+    .sticker-row {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+    }
+    .sticker-btn {
+      border: 1px solid var(--line);
+      background: #FFF;
+      border-radius: 10px;
+      padding: 5px 9px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .voice-bar {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: #FFF6E5;
+      border-top: 1px solid var(--gold);
+      padding: 7px 12px;
+      flex-shrink: 0;
+    }
+    .voice-bar.show { display: flex; }
+    .rec-dot {
+      width: 9px; height: 9px; border-radius: 50%;
+      background: var(--badge); display: inline-block; margin-right: 6px;
+    }
+    .voice-timer { font-size: 12.5px; font-weight: 700; color: var(--crimson-mid); }
+    .voice-preview-aud { height: 30px; max-width: 170px; }
+    .mini-send {
+      border: none; border-radius: 14px; padding: 5px 11px;
+      background: var(--crimson-mid); color: #FFF7DC; font-size: 12px; font-weight: 700; cursor: pointer;
+    }
+
     .caption-bar {
       display: none;
       align-items: center;
@@ -186,6 +270,9 @@
       font-weight: 700;
       color: var(--crimson-mid);
       white-space: nowrap;
+      max-width: 120px;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .caption-input {
       flex: 1;
@@ -209,12 +296,12 @@
     .x-btn { background: none; border: none; font-size: 18px; color: var(--muted); cursor: pointer; }
 
     .composer {
-      background: var(--cream); padding: 7px 8px; display: flex; align-items: flex-end; gap: 6px;
+      background: var(--cream); padding: 7px 8px; display: flex; align-items: flex-end; gap: 5px;
       border-top: 1px solid var(--line); flex-shrink: 0; position: relative;
     }
     .tool-btn {
-      width: 36px; height: 36px; border-radius: 50%; border: 1px solid var(--line);
-      background: #FFF; color: var(--crimson-mid); font-size: 16px; cursor: pointer;
+      width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--line);
+      background: #FFF; color: var(--crimson-mid); font-size: 15px; cursor: pointer;
       display: flex; align-items: center; justify-content: center; flex-shrink: 0;
     }
     .tool-btn.rec { background: var(--badge); color: #FFF; border-color: var(--badge); }
@@ -275,6 +362,44 @@
 
     <div id="msgs" class="messages"></div>
 
+    <div id="pickerPanel" class="picker-panel">
+      <div class="picker-tabs">
+        <span>✨ Premium Icons & Emojis</span>
+        <button class="x-btn" onclick="togglePicker()">✕</button>
+      </div>
+      <div class="emoji-grid">
+        <button class="emoji-chip" onclick="insertEmoji('🔥')">🔥</button>
+        <button class="emoji-chip" onclick="insertEmoji('⚡')">⚡</button>
+        <button class="emoji-chip" onclick="insertEmoji('💎')">💎</button>
+        <button class="emoji-chip" onclick="insertEmoji('👑')">👑</button>
+        <button class="emoji-chip" onclick="insertEmoji('🚀')">🚀</button>
+        <button class="emoji-chip" onclick="insertEmoji('✅')">✅</button>
+        <button class="emoji-chip" onclick="insertEmoji('❤️')">❤️</button>
+        <button class="emoji-chip" onclick="insertEmoji('🙏')">🙏</button>
+        <button class="emoji-chip" onclick="insertEmoji('🎯')">🎯</button>
+        <button class="emoji-chip" onclick="insertEmoji('✨')">✨</button>
+        <button class="emoji-chip" onclick="insertEmoji('🤝')">🤝</button>
+        <button class="emoji-chip" onclick="insertEmoji('💥')">💥</button>
+      </div>
+      <div class="sticker-row">
+        <button class="sticker-btn" onclick="sendQuickSticker('CAACAgIAAxkBAAEK', '🔥')">🔥 Fire Sticker</button>
+        <button class="sticker-btn" onclick="sendQuickSticker('CAACAgIAAxkBAAEL', '👑')">👑 Crown Sticker</button>
+        <button class="sticker-btn" onclick="sendQuickSticker('CAACAgIAAxkBAAEM', '💎')">💎 Diamond Sticker</button>
+      </div>
+    </div>
+
+    <div id="voiceBar" class="voice-bar">
+      <div id="recStatus" style="display:flex;align-items:center;">
+        <span class="rec-dot"></span>
+        <span id="recTimer" class="voice-timer">Recording 0:00</span>
+      </div>
+      <div id="previewBox" style="display:none;align-items:center;gap:6px;flex:1;">
+        <audio id="voicePreviewAud" class="voice-preview-aud" controls></audio>
+        <button class="mini-send" onclick="sendRecordedVoice()">Send</button>
+      </div>
+      <button class="x-btn" onclick="cancelVoice()">✕</button>
+    </div>
+
     <div id="captionBar" class="caption-bar">
       <span id="captionTag" class="caption-tag">📷 Photo</span>
       <input id="captionInput" class="caption-input" type="text" placeholder="Add caption..." />
@@ -298,7 +423,8 @@
       </div>
       <input id="filePicker" type="file" style="display:none" onchange="onFilePicked(event)" />
       <button class="tool-btn" onclick="toggleAttach()" title="Attach">🔗</button>
-      <button id="micBtn" class="tool-btn" onclick="toggleRecord()" title="Voice / Audio">🎤</button>
+      <button class="tool-btn" onclick="togglePicker()" title="Icons & Stickers">✨</button>
+      <button id="micBtn" class="tool-btn" onclick="toggleRecord()" title="Voice Record">🎤</button>
       <textarea id="box" class="input" rows="1" placeholder="Type a message..." oninput="grow(this)"></textarea>
       <button id="sendBtn" class="send" onclick="sendMsg()">➤</button>
     </div>
@@ -317,6 +443,10 @@
     let quoteItem = null;
     let stagedFile = null;
     let stagedKind = "auto";
+    let recordedBlob = null;
+    let recordedUrl = null;
+    let recInterval = null;
+    let recSec = 0;
     let timer = null;
     let mediaRecorder = null;
     let audioChunks = [];
@@ -335,7 +465,42 @@
       return `${url}${sep}init_data=${encodeURIComponent(INIT_DATA)}`;
     }
 
+    function togglePicker() {
+      document.getElementById("attachMenu").classList.remove("show");
+      document.getElementById("pickerPanel").classList.toggle("show");
+    }
+
+    function insertEmoji(em) {
+      const box = document.getElementById("box");
+      box.value = (box.value || "") + em;
+      grow(box);
+      box.focus();
+    }
+
+    async function sendQuickSticker(fileId, emojiLabel) {
+      if (!currentUser) return;
+      document.getElementById("pickerPanel").classList.remove("show");
+      const r = await fetch("/api/send-sticker", {
+        method: "POST",
+        headers: jsonHdrs(),
+        body: JSON.stringify({
+          user_id: currentUser.user_id,
+          file_id: fileId,
+          emoji: emojiLabel,
+          reply_to: quoteItem
+        })
+      });
+      const d = await r.json();
+      if (d.ok) {
+        clearReply();
+        await fetchMsgs();
+        const area = document.getElementById("msgs");
+        area.scrollTop = area.scrollHeight;
+      }
+    }
+
     function toggleAttach() {
+      document.getElementById("pickerPanel").classList.remove("show");
       document.getElementById("attachMenu").classList.toggle("show");
     }
 
@@ -365,10 +530,17 @@
       document.getElementById("captionBar").classList.remove("show");
     }
 
+    function fmtRec(sec) {
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      return `${m}:${s < 10 ? "0" : ""}${s}`;
+    }
+
     async function toggleRecord() {
       const btn = document.getElementById("micBtn");
       if (mediaRecorder && mediaRecorder.state === "recording") {
         mediaRecorder.stop();
+        clearInterval(recInterval);
         btn.classList.remove("rec");
         return;
       }
@@ -377,21 +549,56 @@
         return;
       }
       try {
+        cancelVoice();
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         audioChunks = [];
+        recSec = 0;
         mediaRecorder = new MediaRecorder(stream);
         mediaRecorder.ondataavailable = e => { if (e.data.size > 0) audioChunks.push(e.data); };
-        mediaRecorder.onstop = async () => {
+        mediaRecorder.onstop = () => {
           stream.getTracks().forEach(t => t.stop());
-          const blob = new Blob(audioChunks, { type: "audio/webm" });
-          const file = new File([blob], "voice.webm", { type: "audio/webm" });
-          await uploadMediaFile(file, "voice", "");
+          recordedBlob = new Blob(audioChunks, { type: "audio/webm" });
+          recordedUrl = URL.createObjectURL(recordedBlob);
+          document.getElementById("recStatus").style.display = "none";
+          const pBox = document.getElementById("previewBox");
+          pBox.style.display = "flex";
+          const aud = document.getElementById("voicePreviewAud");
+          aud.src = recordedUrl;
         };
         mediaRecorder.start();
         btn.classList.add("rec");
+        document.getElementById("recStatus").style.display = "flex";
+        document.getElementById("previewBox").style.display = "none";
+        document.getElementById("recTimer").textContent = "Recording 0:00";
+        document.getElementById("voiceBar").classList.add("show");
+        recInterval = setInterval(() => {
+          recSec += 1;
+          document.getElementById("recTimer").textContent = `Recording ${fmtRec(recSec)}`;
+        }, 1000);
       } catch {
         chooseFile("audio", "audio/*");
       }
+    }
+
+    async function sendRecordedVoice() {
+      if (!recordedBlob || !currentUser) return;
+      const file = new File([recordedBlob], "voice.webm", { type: "audio/webm" });
+      await uploadMediaFile(file, "voice", "");
+      cancelVoice();
+    }
+
+    function cancelVoice() {
+      clearInterval(recInterval);
+      if (mediaRecorder && mediaRecorder.state === "recording") {
+        try { mediaRecorder.stop(); } catch {}
+      }
+      if (recordedUrl) {
+        URL.revokeObjectURL(recordedUrl);
+        recordedUrl = null;
+      }
+      recordedBlob = null;
+      document.getElementById("micBtn").classList.remove("rec");
+      document.getElementById("voiceBar").classList.remove("show");
     }
 
     async function uploadMediaFile(file, kind, caption) {
@@ -461,6 +668,8 @@
       currentUser = { user_id: uid, name, username };
       clearReply();
       cancelMedia();
+      cancelVoice();
+      document.getElementById("pickerPanel").classList.remove("show");
       document.getElementById("attachMenu").classList.remove("show");
       document.getElementById("peerName").textContent = name;
       document.getElementById("peerSub").textContent = username ? `${username} · ${uid}` : String(uid);
@@ -476,6 +685,8 @@
       currentUser = null;
       clearReply();
       cancelMedia();
+      cancelVoice();
+      document.getElementById("pickerPanel").classList.remove("show");
       document.getElementById("attachMenu").classList.remove("show");
       document.getElementById("chatView").classList.remove("active");
       document.getElementById("listView").classList.add("active");
@@ -492,6 +703,9 @@
     }
 
     function renderMediaBlock(m) {
+      if (m.msg_type === "sticker") {
+        return `<div class="sticker-emoji">${esc(m.text || "✨")}</div>`;
+      }
       if (!m.has_media || !m.media_url) return "";
       const src = esc(mediaSrc(m.media_url));
       if (m.msg_type === "photo") {
@@ -514,12 +728,16 @@
       area.innerHTML = msgs.map(m => {
         const admin = m.sender === "admin";
         const senderName = admin ? "You" : (currentUser ? currentUser.name : "User");
+        const tickHtml = m.seen
+          ? '<span class="tick-seen">✓✓</span>'
+          : '<span class="tick-single">✓</span>';
+
         const qHtml = m.reply_to && m.reply_to.text
           ? `<div class="quote-line">↳ <strong>${m.reply_to.sender === "admin" ? "You" : esc(currentUser ? currentUser.name : "User")}:</strong> ${esc(m.reply_to.text)}</div>`
           : "";
         const mediaHtml = renderMediaBlock(m);
-        const showText = m.text && !(m.msg_type === "document" && m.has_media && !m.text.includes(" "));
-        const textHtml = showText ? `<div class="msg-text">${esc(m.text)}</div>` : (!m.has_media ? `<div class="msg-text">${esc(m.text)}</div>` : "");
+        const showText = m.msg_type !== "sticker" && m.text && !(m.msg_type === "document" && m.has_media && !m.text.includes(" "));
+        const textHtml = showText ? `<div class="msg-text">${esc(m.text)}</div>` : (m.msg_type !== "sticker" && !m.has_media ? `<div class="msg-text">${esc(m.text)}</div>` : "");
         const qPayload = esc(JSON.stringify({
           id: m.id,
           tg_msg_id: m.tg_msg_id || null,
@@ -528,14 +746,16 @@
         }));
 
         return `
-          <div class="msg-row" onclick='pickQuote(${qPayload})'>
-            <div class="msg-head">
-              <span class="who ${admin ? "admin" : "user"}">${esc(senderName)}</span>
-              <span class="msg-meta">${esc(m.time)}${admin ? '<span class="ticks">✓✓</span>' : ""}</span>
+          <div class="msg-row ${admin ? "admin" : "user"}" onclick='pickQuote(${qPayload})'>
+            <div class="msg-inner">
+              <div class="msg-head">
+                <span class="who ${admin ? "admin" : "user"}">${esc(senderName)}</span>
+                <span class="msg-meta">${esc(m.time)}${tickHtml}</span>
+              </div>
+              ${qHtml}
+              ${mediaHtml}
+              ${textHtml}
             </div>
-            ${qHtml}
-            ${mediaHtml}
-            ${textHtml}
           </div>
         `;
       }).join("");

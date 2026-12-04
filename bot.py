@@ -63,6 +63,8 @@ if not TOKEN or not MONGO_URI:
 
 ADMIN_USER_IDS = [5785924075]
 IST_TZ = ZoneInfo("Asia/Kolkata")
+DEFAULT_MINIAPP_NAME = "Karan Thakur Support System"
+DEFAULT_MINIAPP_SUBTITLE = "CHATS"
 
 admin_modes = {}
 admin_states = {}
@@ -73,6 +75,8 @@ admin_join_msg_buffers = {}
 media_group_buffers = {}
 
 _channel_cache = {"items": [], "expires_at": 0.0}
+_media_bytes_cache = {}
+_MEDIA_CACHE_MAX = 80
 
 bot_app = None
 bot_loop = None
@@ -83,8 +87,8 @@ bot_loop = None
 client = MongoClient(
     MONGO_URI,
     maxPoolSize=50,
-    connectTimeoutMS=8000,
-    serverSelectionTimeoutMS=8000,
+    connectTimeoutMS=6000,
+    serverSelectionTimeoutMS=6000,
     socketTimeoutMS=15000,
 )
 db = client["telegram_broadcast_bot"]
@@ -97,12 +101,26 @@ support_messages_collection = db["support_messages"]
 try:
     mappings_collection.create_index("created_at", expireAfterSeconds=604800)
     support_messages_collection.create_index([("user_id", 1), ("created_at", 1)])
+    users_collection.create_index([("last_message_at", -1)])
 except Exception as e:
     logger.warning(f"Mongo index warning: {e}")
 
 
 def invalidate_channel_cache():
     _channel_cache["expires_at"] = 0.0
+
+
+def cache_media_bytes(cache_key: str, raw_bytes: bytes, mime_type: str):
+    if not raw_bytes or len(raw_bytes) > 12 * 1024 * 1024:
+        return
+    if len(_media_bytes_cache) >= _MEDIA_CACHE_MAX:
+        oldest_key = next(iter(_media_bytes_cache))
+        _media_bytes_cache.pop(oldest_key, None)
+    _media_bytes_cache[cache_key] = (raw_bytes, mime_type)
+
+
+def get_cached_media_bytes(cache_key: str):
+    return _media_bytes_cache.get(cache_key)
 
 
 def format_12h_time(dt):
@@ -186,6 +204,7 @@ def save_support_message(
     mime_type: str = None,
     tg_msg_id: int = None,
     entities=None,
+    update_chat_summary: bool = True,
 ):
     now_dt = datetime.now(timezone.utc)
     seen_by_admin = sender == "admin"
@@ -208,27 +227,43 @@ def save_support_message(
     res = support_messages_collection.insert_one(doc)
     doc["_id"] = str(res.inserted_id)
 
-    update_fields = {
-        "last_message": preview_label(msg_type, text),
-        "last_message_at": now_dt,
-    }
-    if sender == "user":
-        support_messages_collection.update_many(
-            {"user_id": int(user_id), "sender": "admin", "seen_by_user": {"$ne": True}},
-            {"$set": {"seen_by_user": True}},
-        )
-        users_collection.update_one(
-            {"user_id": int(user_id)},
-            {"$set": update_fields, "$inc": {"unread_count": 1}},
-            upsert=True,
-        )
-    else:
-        users_collection.update_one(
-            {"user_id": int(user_id)},
-            {"$set": {**update_fields, "unread_count": 0}},
-            upsert=True,
-        )
+    if update_chat_summary:
+        update_fields = {
+            "last_message": preview_label(msg_type, text),
+            "last_message_at": now_dt,
+        }
+        if sender == "user":
+            support_messages_collection.update_many(
+                {"user_id": int(user_id), "sender": "admin", "seen_by_user": {"$ne": True}},
+                {"$set": {"seen_by_user": True}},
+            )
+            users_collection.update_one(
+                {"user_id": int(user_id)},
+                {"$set": update_fields, "$inc": {"unread_count": 1}},
+                upsert=True,
+            )
+        else:
+            users_collection.update_one(
+                {"user_id": int(user_id)},
+                {"$set": {**update_fields, "unread_count": 0}},
+                upsert=True,
+            )
     return doc
+
+
+def get_miniapp_profile():
+    doc = settings_collection.find_one({"_id": "miniapp_profile"}) or {}
+    dp_file_id = (doc.get("dp_file_id") or "").strip()
+    dp_updated_at = doc.get("dp_updated_at")
+    dp_version = int(dp_updated_at.timestamp()) if isinstance(dp_updated_at, datetime) else 0
+    return {
+        "name": (doc.get("name") or DEFAULT_MINIAPP_NAME).strip() or DEFAULT_MINIAPP_NAME,
+        "subtitle": (doc.get("subtitle") or DEFAULT_MINIAPP_SUBTITLE).strip() or DEFAULT_MINIAPP_SUBTITLE,
+        "has_dp": bool(dp_file_id),
+        "dp_url": f"/api/profile/dp?v={dp_version}" if dp_file_id else None,
+        "dp_file_id": dp_file_id,
+        "dp_mime_type": doc.get("dp_mime_type") or "image/jpeg",
+    }
 
 
 def verify_telegram_webapp_data(init_data: str):
@@ -277,6 +312,19 @@ def run_on_bot_loop(coro, timeout=20):
     return fut.result(timeout=timeout)
 
 
+async def _download_tg_file_bytes(file_id: str, fallback_mime: str = "application/octet-stream"):
+    cache_key = f"tgfile:{file_id}"
+    cached = get_cached_media_bytes(cache_key)
+    if cached:
+        return cached[0], cached[1]
+    tg_file = await bot_app.bot.get_file(file_id)
+    buf = io.BytesIO()
+    await tg_file.download_to_memory(out=buf)
+    raw = buf.getvalue()
+    cache_media_bytes(cache_key, raw, fallback_mime)
+    return raw, fallback_mime
+
+
 def serialize_chat_msg(m):
     msg_type = m.get("msg_type", "text")
     has_media = bool(m.get("file_id"))
@@ -296,6 +344,7 @@ def serialize_chat_msg(m):
         "tg_msg_id": m.get("tg_msg_id"),
         "time": format_12h_time(m.get("created_at")),
         "seen": seen,
+        "edited": bool(m.get("edited", False)),
         "reply_to": m.get("reply_to"),
         "entities": m.get("entities"),
     }
@@ -318,21 +367,157 @@ def chats_miniapp():
     return render_template("chats_miniapp.html")
 
 
+@app.route("/api/profile", methods=["GET", "POST"])
+@admin_api_required
+def api_profile(admin_user):
+    if request.method == "GET":
+        prof = get_miniapp_profile()
+        prof.pop("dp_file_id", None)
+        prof.pop("dp_mime_type", None)
+        return jsonify({"ok": True, "profile": prof})
+
+    update_set = {}
+    if request.content_type and "multipart/form-data" in request.content_type:
+        raw_name = request.form.get("name")
+        raw_subtitle = request.form.get("subtitle")
+        remove_dp = (request.form.get("remove_dp") or "").strip().lower() in ("1", "true", "yes")
+        dp_file = request.files.get("dp") or request.files.get("file")
+
+        if raw_name is not None:
+            cleaned_name = raw_name.strip()
+            if not cleaned_name:
+                return jsonify({"ok": False, "error": "Name cannot be empty"}), 400
+            update_set["name"] = cleaned_name[:80]
+
+        if raw_subtitle is not None:
+            update_set["subtitle"] = (raw_subtitle.strip()[:40]) or DEFAULT_MINIAPP_SUBTITLE
+
+        if remove_dp:
+            current = get_miniapp_profile()
+            if current.get("dp_file_id"):
+                _media_bytes_cache.pop(f"tgfile:{current['dp_file_id']}", None)
+            update_set["dp_file_id"] = ""
+            update_set["dp_mime_type"] = ""
+            update_set["dp_updated_at"] = datetime.now(timezone.utc)
+        elif dp_file:
+            raw_bytes = dp_file.read()
+            if not raw_bytes:
+                return jsonify({"ok": False, "error": "Empty DP image"}), 400
+            mime_type = dp_file.mimetype or "image/jpeg"
+            if not mime_type.startswith("image/"):
+                return jsonify({"ok": False, "error": "Only image files are allowed for DP"}), 400
+
+            async def _upload_dp():
+                bio = io.BytesIO(raw_bytes)
+                bio.name = dp_file.filename or "dp.jpg"
+                sent_ph = await bot_app.bot.send_photo(chat_id=int(admin_user["id"]), photo=bio)
+                return sent_ph.photo[-1].file_id if sent_ph and sent_ph.photo else None
+
+            try:
+                new_file_id = run_on_bot_loop(_upload_dp(), timeout=25)
+            except Exception as e:
+                logger.error(f"Failed to upload Mini App DP: {e}")
+                return jsonify({"ok": False, "error": "Failed to store DP image"}), 500
+
+            if not new_file_id:
+                return jsonify({"ok": False, "error": "Invalid photo response"}), 500
+
+            current = get_miniapp_profile()
+            if current.get("dp_file_id"):
+                _media_bytes_cache.pop(f"tgfile:{current['dp_file_id']}", None)
+            cache_media_bytes(f"tgfile:{new_file_id}", raw_bytes, mime_type)
+
+            update_set["dp_file_id"] = new_file_id
+            update_set["dp_mime_type"] = mime_type
+            update_set["dp_updated_at"] = datetime.now(timezone.utc)
+    else:
+        data = request.get_json(silent=True) or {}
+        if "name" in data:
+            cleaned_name = str(data.get("name") or "").strip()
+            if not cleaned_name:
+                return jsonify({"ok": False, "error": "Name cannot be empty"}), 400
+            update_set["name"] = cleaned_name[:80]
+        if "subtitle" in data:
+            update_set["subtitle"] = (str(data.get("subtitle") or "").strip()[:40]) or DEFAULT_MINIAPP_SUBTITLE
+        if data.get("remove_dp"):
+            current = get_miniapp_profile()
+            if current.get("dp_file_id"):
+                _media_bytes_cache.pop(f"tgfile:{current['dp_file_id']}", None)
+            update_set["dp_file_id"] = ""
+            update_set["dp_mime_type"] = ""
+            update_set["dp_updated_at"] = datetime.now(timezone.utc)
+
+    if update_set:
+        settings_collection.update_one(
+            {"_id": "miniapp_profile"},
+            {"$set": update_set},
+            upsert=True,
+        )
+
+    prof = get_miniapp_profile()
+    prof.pop("dp_file_id", None)
+    prof.pop("dp_mime_type", None)
+    return jsonify({"ok": True, "profile": prof})
+
+
+@app.route("/api/profile/dp", methods=["GET"])
+@admin_api_required
+def api_profile_dp(admin_user):
+    prof = get_miniapp_profile()
+    file_id = prof.get("dp_file_id")
+    if not file_id:
+        return jsonify({"ok": False, "error": "DP not set"}), 404
+    mime_type = prof.get("dp_mime_type") or "image/jpeg"
+
+    try:
+        raw_bytes, resolved_mime = run_on_bot_loop(_download_tg_file_bytes(file_id, mime_type), timeout=20)
+        return send_file(io.BytesIO(raw_bytes), mimetype=resolved_mime, as_attachment=False)
+    except Exception as e:
+        logger.error(f"Mini App DP fetch error: {e}")
+        return jsonify({"ok": False, "error": "Failed to fetch DP"}), 500
+
+
 @app.route("/api/chats", methods=["GET"])
 @admin_api_required
 def api_get_chats(admin_user):
     search_q = (request.args.get("q") or "").strip().lower()
-    raw_users = list(users_collection.find({"user_id": {"$nin": ADMIN_USER_IDS}}))
-    chat_items = []
+    raw_users = list(
+        users_collection.find(
+            {"user_id": {"$nin": ADMIN_USER_IDS}},
+            {
+                "user_id": 1,
+                "first_name": 1,
+                "username": 1,
+                "last_message": 1,
+                "last_message_at": 1,
+                "unread_count": 1,
+            },
+        )
+    )
 
+    latest_by_uid = {}
+    pipeline = [
+        {"$match": {"user_id": {"$nin": ADMIN_USER_IDS}}},
+        {"$sort": {"created_at": -1}},
+        {
+            "$group": {
+                "_id": "$user_id",
+                "text": {"$first": "$text"},
+                "msg_type": {"$first": "$msg_type"},
+                "created_at": {"$first": "$created_at"},
+            }
+        },
+    ]
+    for row in support_messages_collection.aggregate(pipeline):
+        latest_by_uid[row["_id"]] = row
+
+    chat_items = []
     for u in raw_users:
         uid = u.get("user_id")
         if not uid:
             continue
 
-        last_msg_doc = support_messages_collection.find_one(
-            {"user_id": uid}, sort=[("created_at", -1)]
-        )
+        last_msg_doc = latest_by_uid.get(uid)
         last_text = u.get("last_message")
         last_dt = u.get("last_message_at")
         if last_msg_doc:
@@ -404,16 +589,9 @@ def api_get_media(admin_user, msg_id: str):
     file_id = doc["file_id"]
     mime_type = doc.get("mime_type") or "application/octet-stream"
 
-    async def _download():
-        tg_file = await bot_app.bot.get_file(file_id)
-        buf = io.BytesIO()
-        await tg_file.download_to_memory(out=buf)
-        buf.seek(0)
-        return buf
-
     try:
-        buf = run_on_bot_loop(_download(), timeout=25)
-        return send_file(buf, mimetype=mime_type, as_attachment=False)
+        raw_bytes, resolved_mime = run_on_bot_loop(_download_tg_file_bytes(file_id, mime_type), timeout=25)
+        return send_file(io.BytesIO(raw_bytes), mimetype=resolved_mime, as_attachment=False)
     except Exception as e:
         logger.error(f"Media download error for {msg_id}: {e}")
         return jsonify({"ok": False, "error": "Failed to fetch media"}), 500
@@ -481,6 +659,75 @@ def api_send_message(admin_user):
     return jsonify({"ok": True, "message": serialize_chat_msg(saved)})
 
 
+@app.route("/api/edit", methods=["POST"])
+@admin_api_required
+def api_edit_message(admin_user):
+    from bson import ObjectId
+
+    data = request.get_json(silent=True) or {}
+    msg_id = (data.get("id") or "").strip()
+    new_text = (data.get("text") or "").strip()
+    try:
+        user_id = int(data.get("user_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Invalid user_id"}), 400
+
+    if not msg_id or not new_text:
+        return jsonify({"ok": False, "error": "id and text required"}), 400
+
+    try:
+        doc = support_messages_collection.find_one({"_id": ObjectId(msg_id), "user_id": user_id})
+    except Exception:
+        doc = None
+
+    if not doc:
+        return jsonify({"ok": False, "error": "Message not found"}), 404
+
+    if doc.get("sender") != "admin":
+        return jsonify({"ok": False, "error": "Only sent messages can be edited"}), 403
+
+    tg_msg_id = doc.get("tg_msg_id")
+    msg_type = doc.get("msg_type", "text")
+    has_media = bool(doc.get("file_id"))
+
+    if tg_msg_id:
+        async def _edit_tg():
+            if has_media or msg_type in ("photo", "video", "audio", "document", "voice"):
+                return await bot_app.bot.edit_message_caption(
+                    chat_id=user_id,
+                    message_id=int(tg_msg_id),
+                    caption=new_text,
+                )
+            return await bot_app.bot.edit_message_text(
+                chat_id=user_id,
+                message_id=int(tg_msg_id),
+                text=new_text,
+            )
+
+        try:
+            run_on_bot_loop(_edit_tg(), timeout=15)
+        except Exception as e:
+            logger.error(f"Telegram edit failed for user {user_id}, msg {tg_msg_id}: {e}")
+            return jsonify({"ok": False, "error": "Could not edit message on Telegram"}), 500
+
+    support_messages_collection.update_one(
+        {"_id": ObjectId(msg_id)},
+        {"$set": {"text": new_text, "edited": True}},
+    )
+
+    latest_msg = support_messages_collection.find_one(
+        {"user_id": user_id}, sort=[("created_at", -1)]
+    )
+    if latest_msg and str(latest_msg.get("_id")) == msg_id:
+        users_collection.update_one(
+            {"user_id": user_id},
+            {"$set": {"last_message": preview_label(msg_type, new_text)}},
+        )
+
+    updated_doc = support_messages_collection.find_one({"_id": ObjectId(msg_id)})
+    return jsonify({"ok": True, "message": serialize_chat_msg(updated_doc)})
+
+
 @app.route("/api/send-sticker", methods=["POST"])
 @admin_api_required
 def api_send_sticker(admin_user):
@@ -540,7 +787,8 @@ def api_send_media(admin_user):
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "Invalid user_id"}), 400
 
-    caption = (request.form.get("caption") or "").strip()
+    raw_caption = request.form.get("caption")
+    caption = raw_caption.strip() if raw_caption is not None else ""
     kind = (request.form.get("kind") or "auto").strip().lower()
     reply_raw = request.form.get("reply_to")
     reply_to = json.loads(reply_raw) if reply_raw else None
@@ -552,87 +800,187 @@ def api_send_media(admin_user):
         except (TypeError, ValueError):
             reply_tg_id = None
 
-    upload = request.files.get("file")
-    if not user_id or not upload:
-        return jsonify({"ok": False, "error": "user_id and file required"}), 400
+    uploads = request.files.getlist("files")
+    if not uploads:
+        uploads = request.files.getlist("file")
 
-    raw_bytes = upload.read()
-    filename = upload.filename or "file"
-    mime_type = upload.mimetype or "application/octet-stream"
+    if not user_id or not uploads:
+        return jsonify({"ok": False, "error": "user_id and file(s) required"}), 400
 
-    if kind == "auto":
-        if mime_type.startswith("image/"):
-            kind = "photo"
-        elif mime_type.startswith("video/"):
-            kind = "video"
-        elif mime_type.startswith("audio/"):
-            kind = "audio"
-        else:
-            kind = "document"
+    prepared = []
+    for up in uploads:
+        if not up:
+            continue
+        raw_bytes = up.read()
+        if not raw_bytes:
+            continue
+        filename = up.filename or "file"
+        mime_type = up.mimetype or "application/octet-stream"
+        item_kind = kind
+        if item_kind in ("auto", "gallery"):
+            if mime_type.startswith("image/"):
+                item_kind = "photo"
+            elif mime_type.startswith("video/"):
+                item_kind = "video"
+            elif mime_type.startswith("audio/"):
+                item_kind = "audio"
+            else:
+                item_kind = "document"
+        prepared.append({
+            "bytes": raw_bytes,
+            "filename": filename,
+            "mime_type": mime_type,
+            "kind": item_kind,
+        })
 
-    async def _send_media():
-        bio = io.BytesIO(raw_bytes)
-        bio.name = filename
-        kwargs = {
-            "chat_id": user_id,
-            "caption": caption or None,
-        }
-        if reply_tg_id:
-            kwargs["reply_to_message_id"] = reply_tg_id
+    if not prepared:
+        return jsonify({"ok": False, "error": "Empty file(s)"}), 400
+
+    album_eligible = len(prepared) >= 2 and all(
+        it["kind"] in ("photo", "video", "audio", "document") for it in prepared
+    )
+
+    if album_eligible:
+        async def _send_album():
+            media_group = []
+            for idx, it in enumerate(prepared):
+                bio = io.BytesIO(it["bytes"])
+                bio.name = it["filename"]
+                cap_val = (caption or None) if idx == 0 else None
+                if it["kind"] == "photo":
+                    media_group.append(InputMediaPhoto(media=bio, caption=cap_val))
+                elif it["kind"] == "video":
+                    media_group.append(InputMediaVideo(media=bio, caption=cap_val))
+                elif it["kind"] == "audio":
+                    media_group.append(InputMediaAudio(media=bio, caption=cap_val))
+                else:
+                    media_group.append(InputMediaDocument(media=bio, caption=cap_val))
+
+            kwargs = {"chat_id": user_id, "media": media_group}
+            if reply_tg_id:
+                kwargs["reply_to_message_id"] = reply_tg_id
+            try:
+                return await bot_app.bot.send_media_group(**kwargs)
+            except BadRequest:
+                kwargs.pop("reply_to_message_id", None)
+                return await bot_app.bot.send_media_group(**kwargs)
 
         try:
-            if kind == "photo":
-                return await bot_app.bot.send_photo(photo=bio, **kwargs)
-            if kind == "video":
-                return await bot_app.bot.send_video(video=bio, **kwargs)
-            if kind == "voice":
-                return await bot_app.bot.send_voice(voice=bio, **kwargs)
-            if kind == "audio":
-                return await bot_app.bot.send_audio(audio=bio, **kwargs)
-            return await bot_app.bot.send_document(document=bio, **kwargs)
-        except BadRequest:
-            kwargs.pop("reply_to_message_id", None)
-            bio.seek(0)
-            if kind == "photo":
-                return await bot_app.bot.send_photo(photo=bio, **kwargs)
-            if kind == "video":
-                return await bot_app.bot.send_video(video=bio, **kwargs)
-            if kind == "voice":
-                return await bot_app.bot.send_voice(voice=bio, **kwargs)
-            if kind == "audio":
-                return await bot_app.bot.send_audio(audio=bio, **kwargs)
-            return await bot_app.bot.send_document(document=bio, **kwargs)
+            sent_list = run_on_bot_loop(_send_album(), timeout=45)
+        except Exception as e:
+            logger.error(f"Album send error to {user_id}: {e}")
+            return jsonify({"ok": False, "error": "Telegram album delivery failed"}), 500
 
-    try:
-        sent = run_on_bot_loop(_send_media(), timeout=30)
-    except Exception as e:
-        logger.error(f"Media send error to {user_id}: {e}")
-        return jsonify({"ok": False, "error": "Telegram media delivery failed"}), 500
+        saved_msgs = []
+        for idx, it in enumerate(prepared):
+            sent_m = sent_list[idx] if sent_list and idx < len(sent_list) else None
+            saved_file_id = None
+            if sent_m:
+                if sent_m.photo:
+                    saved_file_id = sent_m.photo[-1].file_id
+                elif sent_m.video:
+                    saved_file_id = sent_m.video.file_id
+                elif sent_m.audio:
+                    saved_file_id = sent_m.audio.file_id
+                elif sent_m.document:
+                    saved_file_id = sent_m.document.file_id
 
-    saved_file_id = None
-    if sent:
-        if sent.photo:
-            saved_file_id = sent.photo[-1].file_id
-        elif sent.video:
-            saved_file_id = sent.video.file_id
-        elif sent.voice:
-            saved_file_id = sent.voice.file_id
-        elif sent.audio:
-            saved_file_id = sent.audio.file_id
-        elif sent.document:
-            saved_file_id = sent.document.file_id
+            if saved_file_id:
+                cache_media_bytes(f"tgfile:{saved_file_id}", it["bytes"], it["mime_type"])
 
-    saved = save_support_message(
-        user_id=user_id,
-        sender="admin",
-        text=caption or (filename if kind == "document" else ""),
-        reply_to=reply_to,
-        msg_type=kind,
-        file_id=saved_file_id,
-        mime_type=mime_type,
-        tg_msg_id=sent.message_id if sent else None,
-    )
-    return jsonify({"ok": True, "message": serialize_chat_msg(saved)})
+            item_text = (caption or "") if idx == 0 else (it["filename"] if it["kind"] == "document" else "")
+            saved = save_support_message(
+                user_id=user_id,
+                sender="admin",
+                text=item_text,
+                reply_to=reply_to if idx == 0 else None,
+                msg_type=it["kind"],
+                file_id=saved_file_id,
+                mime_type=it["mime_type"],
+                tg_msg_id=sent_m.message_id if sent_m else None,
+                update_chat_summary=(idx == len(prepared) - 1),
+            )
+            saved_msgs.append(serialize_chat_msg(saved))
+
+        return jsonify({"ok": True, "messages": saved_msgs, "message": saved_msgs[-1]})
+
+    saved_msgs = []
+    for idx, it in enumerate(prepared):
+        raw_bytes = it["bytes"]
+        filename = it["filename"]
+        mime_type = it["mime_type"]
+        item_kind = it["kind"]
+        item_caption = (caption or None) if idx == 0 else None
+
+        async def _send_single(b_data=raw_bytes, fname=filename, knd=item_kind, cap_str=item_caption):
+            bio = io.BytesIO(b_data)
+            bio.name = fname
+            kwargs = {
+                "chat_id": user_id,
+                "caption": cap_str,
+            }
+            if reply_tg_id and idx == 0:
+                kwargs["reply_to_message_id"] = reply_tg_id
+
+            try:
+                if knd == "photo":
+                    return await bot_app.bot.send_photo(photo=bio, **kwargs)
+                if knd == "video":
+                    return await bot_app.bot.send_video(video=bio, **kwargs)
+                if knd == "voice":
+                    return await bot_app.bot.send_voice(voice=bio, **kwargs)
+                if knd == "audio":
+                    return await bot_app.bot.send_audio(audio=bio, **kwargs)
+                return await bot_app.bot.send_document(document=bio, **kwargs)
+            except BadRequest:
+                kwargs.pop("reply_to_message_id", None)
+                bio.seek(0)
+                if knd == "photo":
+                    return await bot_app.bot.send_photo(photo=bio, **kwargs)
+                if knd == "video":
+                    return await bot_app.bot.send_video(video=bio, **kwargs)
+                if knd == "voice":
+                    return await bot_app.bot.send_voice(voice=bio, **kwargs)
+                if knd == "audio":
+                    return await bot_app.bot.send_audio(audio=bio, **kwargs)
+                return await bot_app.bot.send_document(document=bio, **kwargs)
+
+        try:
+            sent = run_on_bot_loop(_send_single(), timeout=30)
+        except Exception as e:
+            logger.error(f"Media send error to {user_id}: {e}")
+            return jsonify({"ok": False, "error": "Telegram media delivery failed"}), 500
+
+        saved_file_id = None
+        if sent:
+            if sent.photo:
+                saved_file_id = sent.photo[-1].file_id
+            elif sent.video:
+                saved_file_id = sent.video.file_id
+            elif sent.voice:
+                saved_file_id = sent.voice.file_id
+            elif sent.audio:
+                saved_file_id = sent.audio.file_id
+            elif sent.document:
+                saved_file_id = sent.document.file_id
+
+        if saved_file_id:
+            cache_media_bytes(f"tgfile:{saved_file_id}", raw_bytes, mime_type)
+
+        saved = save_support_message(
+            user_id=user_id,
+            sender="admin",
+            text=(caption or "") if idx == 0 else (filename if item_kind == "document" else ""),
+            reply_to=reply_to if idx == 0 else None,
+            msg_type=item_kind,
+            file_id=saved_file_id,
+            mime_type=mime_type,
+            tg_msg_id=sent.message_id if sent else None,
+            update_chat_summary=(idx == len(prepared) - 1),
+        )
+        saved_msgs.append(serialize_chat_msg(saved))
+
+    return jsonify({"ok": True, "messages": saved_msgs, "message": saved_msgs[-1]})
 
 
 def run_flask():

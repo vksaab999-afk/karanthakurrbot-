@@ -1,20 +1,19 @@
 import asyncio
-from datetime import datetime, timezone
 import hashlib
 import hmac
-from io import BytesIO
+import io
 import json
 import logging
-import mimetypes
 import os
 import re
+from datetime import datetime, timezone
+from functools import wraps
 from threading import Thread
-import time
 from urllib.parse import parse_qsl
+from zoneinfo import ZoneInfo
 
-from bson import ObjectId
-from flask import Flask, Response, jsonify, render_template, request
-from pymongo import ASCENDING, MongoClient
+from flask import Flask, jsonify, render_template, request, send_file
+from pymongo import MongoClient
 from telegram import (
     BotCommand,
     BotCommandScopeChat,
@@ -52,49 +51,18 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ------------------------------------------------------------------
-# Environment & Configuration
+# Safe Config
 # ------------------------------------------------------------------
 TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 MONGO_URI = os.environ.get("MONGO_URI", "").strip()
 MINIAPP_URL = os.environ.get("MINIAPP_URL", "").strip()
 
-ADMIN_IDS_RAW = os.environ.get("ADMIN_USER_IDS", "5785924075,6477092848")
-ADMIN_USER_IDS = []
-for part in ADMIN_IDS_RAW.replace(";", ",").split(","):
-    part = part.strip()
-    if part.isdigit():
-        ADMIN_USER_IDS.append(int(part))
-if not ADMIN_USER_IDS:
-    ADMIN_USER_IDS = [5785924075]
+if not TOKEN or not MONGO_URI:
+    logger.error("BOT_TOKEN ya MONGO_URI missing hai Environment Variables me!")
 
-# ------------------------------------------------------------------
-# MongoDB Connection (Pooled + Indexed)
-# ------------------------------------------------------------------
-if not MONGO_URI:
-    raise RuntimeError("MONGO_URI environment variable missing!")
+ADMIN_USER_IDS = [5785924075]
+IST_TZ = ZoneInfo("Asia/Kolkata")
 
-client = MongoClient(MONGO_URI, maxPoolSize=50, serverSelectionTimeoutMS=8000)
-try:
-    db = client.get_default_database()
-except Exception:
-    db = client["karanthakurrbot"]
-
-channels_collection = db["channels"]
-users_collection = db["users"]
-mappings_collection = db["broadcast_mappings"]
-settings_collection = db["bot_settings"]
-support_messages_collection = db["support_messages"]
-support_chats_collection = db["support_chats"]
-
-try:
-    support_messages_collection.create_index([("user_id", ASCENDING), ("created_at", ASCENDING)])
-    support_chats_collection.create_index([("last_ts", ASCENDING)])
-except Exception as e:
-    logger.warning(f"Index creation warning: {e}")
-
-# ------------------------------------------------------------------
-# State Management
-# ------------------------------------------------------------------
 admin_modes = {}
 admin_states = {}
 pending_broadcast_messages = {}
@@ -103,206 +71,93 @@ admin_start_msg_buffers = {}
 admin_join_msg_buffers = {}
 media_group_buffers = {}
 
-_channel_cache = {"items": [], "expires_at": 0.0}
 bot_app = None
 bot_loop = None
 
 # ------------------------------------------------------------------
-# Flask Web Server & Mini App Support APIs
+# Mongo Setup & Auto-TTL Index
 # ------------------------------------------------------------------
-app = Flask(__name__)
+client = MongoClient(MONGO_URI)
+db = client["telegram_broadcast_bot"]
+channels_collection = db["active_channels"]
+mappings_collection = db["broadcast_mappings"]
+users_collection = db["bot_users"]
+settings_collection = db["welcome_settings"]
+support_messages_collection = db["support_messages"]
+
+mappings_collection.create_index("created_at", expireAfterSeconds=604800)
+support_messages_collection.create_index([("user_id", 1), ("created_at", 1)])
 
 
-def _verify_init_data(init_data_str: str):
-    if not init_data_str or not TOKEN:
-        return None
-    try:
-        vals = dict(parse_qsl(init_data_str, keep_blank_values=True))
-        received_hash = vals.pop("hash", None)
-        if not received_hash:
-            return None
-        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(vals.items()))
-        secret_key = hmac.new(b"WebAppData", TOKEN.encode("utf-8"), hashlib.sha256).digest()
-        calculated_hash = hmac.new(
-            secret_key, data_check_string.encode("utf-8"), hashlib.sha256
-        ).hexdigest()
-        if not hmac.compare_digest(calculated_hash, received_hash):
-            return None
-        auth_date = int(vals.get("auth_date", "0") or "0")
-        if auth_date and (time.time() - auth_date) > 86400:
-            return None
-        user_raw = vals.get("user")
-        if not user_raw:
-            return None
-        return json.loads(user_raw)
-    except Exception:
-        return None
-
-
-def _get_authed_admin():
-    init_data = (
-        request.headers.get("X-Telegram-Init-Data")
-        or request.args.get("init_data")
-        or (request.get_json(silent=True) or {}).get("init_data")
-        or ""
-    )
-    user_obj = _verify_init_data(init_data)
-    if not user_obj:
-        return None
-    uid = int(user_obj.get("id", 0) or 0)
-    if uid not in ADMIN_USER_IDS:
-        return None
-    return uid
-
-
-def _format_ts(dt):
-    if not dt:
+def format_12h_time(dt):
+    if not isinstance(dt, datetime):
         return ""
-    if isinstance(dt, (int, float)):
-        dt = datetime.fromtimestamp(dt, tz=timezone.utc)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).strftime("%H:%M")
+    return dt.astimezone(IST_TZ).strftime("%I:%M %p")
 
 
-def _extract_init_data_from_req():
-    return (
-        request.headers.get("X-Telegram-Init-Data")
-        or request.args.get("init_data")
-        or (request.get_json(silent=True) or {}).get("init_data")
-        or ""
-    )
+def extract_media_meta(msg):
+    if msg.sticker:
+        st_emoji = msg.sticker.emoji or "✨"
+        return "sticker", msg.sticker.file_id, "image/webp", st_emoji
+    if msg.photo:
+        return "photo", msg.photo[-1].file_id, "image/jpeg", msg.caption or ""
+    if msg.video:
+        return "video", msg.video.file_id, msg.video.mime_type or "video/mp4", msg.caption or ""
+    if msg.voice:
+        return "voice", msg.voice.file_id, msg.voice.mime_type or "audio/ogg", msg.caption or ""
+    if msg.audio:
+        return "audio", msg.audio.file_id, msg.audio.mime_type or "audio/mpeg", msg.caption or ""
+    if msg.document:
+        doc_name = msg.document.file_name or "Document"
+        cap = msg.caption if msg.caption else doc_name
+        return "document", msg.document.file_id, msg.document.mime_type or "application/octet-stream", cap
+    return "text", None, None, msg.text or ""
 
 
-def _get_authed_viewer():
-    init_data = _extract_init_data_from_req()
-    user_obj = _verify_init_data(init_data)
-    if not user_obj:
-        return None
-    uid = int(user_obj.get("id", 0) or 0)
-    if not uid:
-        return None
-    role = "admin" if uid in ADMIN_USER_IDS else "user"
-    return {"user_id": uid, "role": role, "user": user_obj}
+def preview_label(msg_type: str, text: str) -> str:
+    if text:
+        return text
+    labels = {
+        "sticker": "✨ Sticker",
+        "photo": "📷 Photo",
+        "video": "🎥 Video",
+        "audio": "🎵 Audio",
+        "voice": "🎤 Voice message",
+        "document": "📎 Document",
+    }
+    return labels.get(msg_type, "Message")
 
 
 def serialize_entities(entities):
     if not entities:
         return None
-    out = []
+    res = []
     for e in entities:
-        d = {
+        res.append({
             "type": e.type,
             "offset": e.offset,
             "length": e.length,
-        }
-        if getattr(e, "url", None):
-            d["url"] = e.url
-        if getattr(e, "user", None):
-            d["user_id"] = e.user.id
-        if getattr(e, "language", None):
-            d["language"] = e.language
-        if getattr(e, "custom_emoji_id", None):
-            d["custom_emoji_id"] = e.custom_emoji_id
-        out.append(d)
-    return out or None
+            "url": e.url,
+            "custom_emoji_id": e.custom_emoji_id
+        })
+    return res
 
 
-def deserialize_entities(raw_list):
-    if not raw_list or not isinstance(raw_list, list):
+def deserialize_entities(raw_entities):
+    if not raw_entities:
         return None
-    out = []
-    for item in raw_list:
-        if not isinstance(item, dict):
-            continue
-        etype = item.get("type")
-        offset = item.get("offset")
-        length = item.get("length")
-        if etype is None or offset is None or length is None:
-            continue
-        kwargs = {}
-        if item.get("url"):
-            kwargs["url"] = item["url"]
-        if item.get("language"):
-            kwargs["language"] = item["language"]
-        if item.get("custom_emoji_id"):
-            kwargs["custom_emoji_id"] = str(item["custom_emoji_id"])
-        try:
-            out.append(MessageEntity(type=etype, offset=int(offset), length=int(length), **kwargs))
-        except Exception:
-            pass
-    return out or None
-
-
-def build_custom_emoji_entities(text: str, custom_emoji_id: str):
-    if not text or not custom_emoji_id:
-        return None
-    cid = str(custom_emoji_id).strip()
-    if not cid:
-        return None
-    emoji_regex = re.compile(
-        "["
-        "\U0001F300-\U0001F9FF"
-        "\U00002600-\U000027BF"
-        "\U0001FA70-\U0001FAFF"
-        "\u2764\uFE0F"
-        "]+"
-    )
-    ents = []
-    for m in emoji_regex.finditer(text):
-        ents.append(
-            MessageEntity(
-                type="custom_emoji",
-                offset=m.start(),
-                length=m.end() - m.start(),
-                custom_emoji_id=cid,
-            )
-        )
-    if not ents:
-        ents.append(
-            MessageEntity(
-                type="custom_emoji",
-                offset=0,
-                length=min(len(text), 2),
-                custom_emoji_id=cid,
-            )
-        )
-    return ents
-
-
-def extract_media_meta(msg):
-    if msg.photo:
-        return "photo", msg.photo[-1].file_id, "image/jpeg", (msg.caption or "")
-    if msg.video:
-        return "video", msg.video.file_id, (msg.video.mime_type or "video/mp4"), (msg.caption or "")
-    if msg.voice:
-        return "voice", msg.voice.file_id, (msg.voice.mime_type or "audio/ogg"), (msg.caption or "")
-    if msg.audio:
-        return "audio", msg.audio.file_id, (msg.audio.mime_type or "audio/mpeg"), (msg.caption or "")
-    if msg.document:
-        doc_name = msg.document.file_name or "Document"
-        txt = f"{doc_name} — {msg.caption}".strip(" —") if msg.caption else doc_name
-        return "document", msg.document.file_id, (msg.document.mime_type or "application/octet-stream"), txt
-    if msg.sticker:
-        return "sticker", msg.sticker.file_id, "image/webp", (msg.sticker.emoji or "✨")
-    return "text", None, None, (msg.text or msg.caption or "")
-
-
-def preview_label(msg_type, text):
-    clean = (text or "").strip()
-    if msg_type == "photo":
-        return f"📷 Photo{': ' + clean if clean else ''}"
-    if msg_type == "video":
-        return f"🎥 Video{': ' + clean if clean else ''}"
-    if msg_type == "voice":
-        return "🎤 Voice message"
-    if msg_type == "audio":
-        return f"🎵 Audio{': ' + clean if clean else ''}"
-    if msg_type == "document":
-        return f"📎 {clean or 'Document'}"
-    if msg_type == "sticker":
-        return f"✨ Sticker {clean}".strip()
-    return clean
+    res = []
+    for e in raw_entities:
+        res.append(MessageEntity(
+            type=e["type"],
+            offset=e["offset"],
+            length=e["length"],
+            url=e.get("url"),
+            custom_emoji_id=e.get("custom_emoji_id")
+        ))
+    return res
 
 
 def save_support_message(
@@ -311,521 +166,428 @@ def save_support_message(
     text: str,
     reply_to=None,
     msg_type: str = "text",
-    file_id=None,
-    mime_type=None,
-    tg_msg_id=None,
+    file_id: str = None,
+    mime_type: str = None,
+    tg_msg_id: int = None,
     entities=None,
-    album_id=None,
-    update_chat_summary: bool = True,
 ):
-    now = datetime.now(timezone.utc)
+    now_dt = datetime.now(timezone.utc)
+    seen_by_admin = sender == "admin"
+    seen_by_user = False
+
     doc = {
         "user_id": int(user_id),
         "sender": sender,
         "text": text or "",
-        "msg_type": msg_type or "text",
+        "msg_type": msg_type,
         "file_id": file_id,
         "mime_type": mime_type,
         "tg_msg_id": tg_msg_id,
-        "entities": entities,
-        "album_id": album_id,
         "reply_to": reply_to,
-        "seen_by_admin": True if sender == "admin" else False,
-        "seen_by_user": True if sender == "user" else False,
-        "created_at": now,
+        "entities": entities,
+        "seen_by_admin": seen_by_admin,
+        "seen_by_user": seen_by_user,
+        "created_at": now_dt,
     }
     res = support_messages_collection.insert_one(doc)
-    doc["_id"] = res.inserted_id
+    doc["_id"] = str(res.inserted_id)
 
-    if update_chat_summary:
-        prev = preview_label(msg_type, text)
-        chat_update = {
-            "$set": {
-                "last_message": prev,
-                "last_sender": sender,
-                "last_ts": now,
-            },
-            "$setOnInsert": {"user_id": int(user_id)},
-        }
-        if sender == "user":
-            chat_update["$inc"] = {"unread_count": 1}
-        support_chats_collection.update_one({"user_id": int(user_id)}, chat_update, upsert=True)
+    update_fields = {
+        "last_message": preview_label(msg_type, text),
+        "last_message_at": now_dt,
+    }
+    if sender == "user":
+        support_messages_collection.update_many(
+            {"user_id": int(user_id), "sender": "admin", "seen_by_user": {"$ne": True}},
+            {"$set": {"seen_by_user": True}},
+        )
+        users_collection.update_one(
+            {"user_id": int(user_id)},
+            {"$set": update_fields, "$inc": {"unread_count": 1}},
+            upsert=True,
+        )
+    else:
+        users_collection.update_one(
+            {"user_id": int(user_id)},
+            {"$set": {**update_fields, "unread_count": 0}},
+            upsert=True,
+        )
     return doc
 
 
-def serialize_chat_msg(m):
-    has_media = bool(m.get("file_id"))
-    msg_type = m.get("msg_type") or "text"
-    seen = bool(m.get("seen_by_user")) if m.get("sender") == "admin" else bool(m.get("seen_by_admin"))
-    return {
-        "id": str(m["_id"]),
-        "sender": m.get("sender"),
-        "text": m.get("text", ""),
-        "msg_type": msg_type,
-        "has_media": has_media,
-        "media_url": f"/api/media/{m['_id']}" if has_media else None,
-        "album_id": m.get("album_id"),
-        "tg_msg_id": m.get("tg_msg_id"),
-        "reply_to": m.get("reply_to"),
-        "seen": seen,
-        "time": _format_ts(m.get("created_at")),
-    }
+def verify_telegram_webapp_data(init_data: str):
+    if not init_data or not TOKEN:
+        return None
+    try:
+        parsed = dict(parse_qsl(init_data, keep_blank_values=True))
+        received_hash = parsed.pop("hash", None)
+        if not received_hash:
+            return None
+
+        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+        secret_key = hmac.new(b"WebAppData", TOKEN.encode("utf-8"), hashlib.sha256).digest()
+        calculated_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+
+        if not hmac.compare_digest(calculated_hash, received_hash):
+            return None
+
+        user_raw = parsed.get("user")
+        if not user_raw:
+            return None
+        user_obj = json.loads(user_raw)
+        if int(user_obj.get("id", 0)) not in ADMIN_USER_IDS:
+            return None
+        return user_obj
+    except Exception as e:
+        logger.error(f"MiniApp auth error: {e}")
+        return None
+
+
+def admin_api_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        init_data = request.headers.get("X-Telegram-Init-Data", "") or request.args.get("init_data", "")
+        admin_user = verify_telegram_webapp_data(init_data)
+        if not admin_user:
+            return jsonify({"ok": False, "error": "Unauthorized"}), 401
+        return fn(admin_user, *args, **kwargs)
+    return wrapper
 
 
 def run_on_bot_loop(coro, timeout=20):
-    if bot_loop and bot_loop.is_running():
-        fut = asyncio.run_coroutine_threadsafe(coro, bot_loop)
-        return fut.result(timeout=timeout)
-    return asyncio.run(coro)
+    if not bot_app or not bot_loop:
+        raise RuntimeError("Bot loop not ready")
+    fut = asyncio.run_coroutine_threadsafe(coro, bot_loop)
+    return fut.result(timeout=timeout)
 
 
-def _get_bot_username_safe():
-    try:
-        if bot_app and getattr(bot_app.bot, "username", None):
-            return bot_app.bot.username
-    except Exception:
-        pass
-    return ""
+def serialize_chat_msg(m):
+    msg_type = m.get("msg_type", "text")
+    has_media = bool(m.get("file_id"))
+    sender = m.get("sender", "user")
+    if sender == "admin":
+        seen = bool(m.get("seen_by_user", False))
+    else:
+        seen = bool(m.get("seen_by_admin", False))
+
+    return {
+        "id": str(m.get("_id")),
+        "sender": sender,
+        "msg_type": msg_type,
+        "text": m.get("text", ""),
+        "has_media": has_media,
+        "media_url": f"/api/media/{m.get('_id')}" if has_media else None,
+        "tg_msg_id": m.get("tg_msg_id"),
+        "time": format_12h_time(m.get("created_at")),
+        "seen": seen,
+        "reply_to": m.get("reply_to"),
+        "entities": m.get("entities"),
+    }
 
 
-async def notify_admin_new_message(bot, user_obj, preview_txt):
-    uid = user_obj.id
-    u_doc = users_collection.find_one({"user_id": uid}) or {}
-    c_doc = support_chats_collection.find_one({"user_id": uid}) or {}
-    display_name = (
-        u_doc.get("first_name")
-        or user_obj.first_name
-        or (f"@{user_obj.username}" if user_obj.username else f"User {uid}")
-    )
-    unread_for_user = int(c_doc.get("unread_count") or 1)
-    total_unread_users = support_chats_collection.count_documents({"unread_count": {"$gt": 0}})
-    total_unread_msgs = int(
-        sum(
-            int(x.get("unread_count") or 0)
-            for x in support_chats_collection.find({"unread_count": {"$gt": 0}}, {"unread_count": 1})
-        )
-    )
-
-    alert_text = (
-        f"🔔 *New Support Message*\n"
-        f"👤 *{display_name}* (`{uid}`)\n"
-        f"💬 {preview_txt[:140]}\n"
-        f"📥 Waiting: *{total_unread_users}* users ({total_unread_msgs} new msgs · {unread_for_user} in chat)"
-    )
-    kb = None
-    if MINIAPP_URL:
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("💬 Open CHATS", web_app=WebAppInfo(url=MINIAPP_URL))]])
-
-    for admin_id in ADMIN_USER_IDS:
-        try:
-            await bot.send_message(chat_id=admin_id, text=alert_text, parse_mode="Markdown", reply_markup=kb)
-        except Exception:
-            pass
+# ------------------------------------------------------------------
+# Flask Web Server & Mini App APIs
+# ------------------------------------------------------------------
+app = Flask(__name__, template_folder="templates", static_folder="static")
 
 
 @app.route("/")
-@app.route("/miniapp/chats")
-def miniapp_chats_page():
+def home():
+    return "Karan Thakur Support System & Broadcast Bot is active 24x7!"
+
+
+@app.route("/chats-app")
+def chats_miniapp():
     return render_template("chats_miniapp.html")
 
 
-@app.route("/api/chats")
-def api_chats():
-    if not _get_authed_admin():
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+@app.route("/api/chats", methods=["GET"])
+@admin_api_required
+def api_get_chats(admin_user):
+    search_q = (request.args.get("q") or "").strip().lower()
+    raw_users = list(users_collection.find({"user_id": {"$nin": ADMIN_USER_IDS}}))
+    chat_items = []
 
-    chat_docs = list(support_chats_collection.find({}).sort("last_ts", -1).limit(200))
-    user_ids = [int(c["user_id"]) for c in chat_docs if c.get("user_id") is not None]
-    users_map = {
-        int(u["user_id"]): u
-        for u in users_collection.find({"user_id": {"$in": user_ids}})
-    }
+    for u in raw_users:
+        uid = u.get("user_id")
+        if not uid:
+            continue
 
-    items = []
-    unread_users = 0
-    unread_messages = 0
-    for c in chat_docs:
-        uid = int(c["user_id"])
-        u = users_map.get(uid, {})
-        first = (u.get("first_name") or "").strip()
-        last = (u.get("last_name") or "").strip()
-        full_name = f"{first} {last}".strip() or u.get("username") or f"User {uid}"
-        uname = f"@{u['username']}" if u.get("username") else ""
-        unread = int(c.get("unread_count") or 0)
-        if unread > 0:
-            unread_users += 1
-            unread_messages += unread
-        items.append({
+        last_msg_doc = support_messages_collection.find_one(
+            {"user_id": uid}, sort=[("created_at", -1)]
+        )
+        last_text = u.get("last_message")
+        last_dt = u.get("last_message_at")
+        if last_msg_doc:
+            last_text = preview_label(last_msg_doc.get("msg_type", "text"), last_msg_doc.get("text", ""))
+            last_dt = last_msg_doc.get("created_at")
+
+        if not last_msg_doc and not last_text:
+            continue
+
+        name = u.get("first_name") or f"User {uid}"
+        username = u.get("username") or ""
+        if search_q and search_q not in name.lower() and search_q not in username.lower() and search_q not in str(uid):
+            continue
+
+        sort_ts = last_dt.timestamp() if isinstance(last_dt, datetime) else 0.0
+        time_str = format_12h_time(last_dt)
+
+        chat_items.append({
             "user_id": uid,
-            "name": full_name,
-            "username": uname,
-            "last_message": c.get("last_message") or "",
-            "time": _format_ts(c.get("last_ts")),
-            "unread": unread,
+            "name": name,
+            "username": f"@{username}" if username else "",
+            "last_message": last_text or "",
+            "time": time_str,
+            "sort_ts": sort_ts,
+            "unread": int(u.get("unread_count", 0) or 0),
         })
-    return jsonify({
-        "ok": True,
-        "chats": items,
-        "unread_users": unread_users,
-        "unread_messages": unread_messages,
-        "bot_username": _get_bot_username_safe(),
-    })
+
+    chat_items.sort(key=lambda x: x["sort_ts"], reverse=True)
+    return jsonify({"ok": True, "chats": chat_items})
 
 
-@app.route("/api/messages/<int:target_user_id>")
-def api_messages(target_user_id):
-    viewer = _get_authed_viewer()
-    if not viewer:
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-    if viewer["role"] != "admin" and viewer["user_id"] != int(target_user_id):
-        return jsonify({"ok": False, "error": "Forbidden"}), 403
-
-    if viewer["role"] == "admin":
-        support_chats_collection.update_one(
-            {"user_id": int(target_user_id)},
-            {"$set": {"unread_count": 0}},
-        )
-        support_messages_collection.update_many(
-            {"user_id": int(target_user_id), "sender": "user", "seen_by_admin": {"$ne": True}},
-            {"$set": {"seen_by_admin": True}},
-        )
-    else:
-        support_messages_collection.update_many(
-            {"user_id": int(target_user_id), "sender": "admin", "seen_by_user": {"$ne": True}},
-            {"$set": {"seen_by_user": True}},
-        )
-
-    msgs = list(
-        support_messages_collection.find({"user_id": int(target_user_id)})
-        .sort("created_at", 1)
-        .limit(300)
+@app.route("/api/messages/<int:user_id>", methods=["GET"])
+@admin_api_required
+def api_get_messages(admin_user, user_id: int):
+    users_collection.update_one({"user_id": user_id}, {"$set": {"unread_count": 0}})
+    support_messages_collection.update_many(
+        {"user_id": user_id, "sender": "user", "seen_by_admin": {"$ne": True}},
+        {"$set": {"seen_by_admin": True}},
     )
+
+    u_doc = users_collection.find_one({"user_id": user_id}) or {}
+    msgs_cursor = support_messages_collection.find({"user_id": user_id}).sort("created_at", 1)
+    messages = [serialize_chat_msg(m) for m in msgs_cursor]
+
     return jsonify({
         "ok": True,
-        "messages": [serialize_chat_msg(m) for m in msgs],
-        "bot_username": _get_bot_username_safe(),
+        "user": {
+            "user_id": user_id,
+            "name": u_doc.get("first_name") or f"User {user_id}",
+            "username": f"@{u_doc['username']}" if u_doc.get("username") else "",
+        },
+        "messages": messages,
     })
 
 
-@app.route("/api/media/<msg_id>")
-def api_media(msg_id):
-    viewer = _get_authed_viewer()
-    if not viewer:
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+@app.route("/api/media/<msg_id>", methods=["GET"])
+@admin_api_required
+def api_get_media(admin_user, msg_id: str):
+    from bson import ObjectId
 
     try:
-        oid = ObjectId(msg_id)
+        doc = support_messages_collection.find_one({"_id": ObjectId(msg_id)})
     except Exception:
-        return jsonify({"ok": False, "error": "Invalid id"}), 400
+        doc = None
 
-    doc = support_messages_collection.find_one({"_id": oid})
     if not doc or not doc.get("file_id"):
-        return jsonify({"ok": False, "error": "Not found"}), 404
-    if viewer["role"] != "admin" and int(doc.get("user_id", 0)) != viewer["user_id"]:
-        return jsonify({"ok": False, "error": "Forbidden"}), 403
+        return jsonify({"ok": False, "error": "Media not found"}), 404
 
-    if not bot_app:
-        return jsonify({"ok": False, "error": "Bot not ready"}), 503
+    file_id = doc["file_id"]
+    mime_type = doc.get("mime_type") or "application/octet-stream"
 
     async def _download():
-        tg_file = await bot_app.bot.get_file(doc["file_id"])
-        buf = BytesIO()
+        tg_file = await bot_app.bot.get_file(file_id)
+        buf = io.BytesIO()
         await tg_file.download_to_memory(out=buf)
-        return buf.getvalue()
+        buf.seek(0)
+        return buf
 
     try:
-        raw_bytes = run_on_bot_loop(_download(), timeout=25)
+        buf = run_on_bot_loop(_download(), timeout=25)
+        return send_file(buf, mimetype=mime_type, as_attachment=False)
     except Exception as e:
         logger.error(f"Media download error for {msg_id}: {e}")
-        return jsonify({"ok": False, "error": "Media fetch failed"}), 502
-
-    mime = doc.get("mime_type") or "application/octet-stream"
-    return Response(raw_bytes, mimetype=mime, headers={"Cache-Control": "private, max-age=300"})
+        return jsonify({"ok": False, "error": "Failed to fetch media"}), 500
 
 
 @app.route("/api/send", methods=["POST"])
-def api_send():
-    if not _get_authed_admin():
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-
+@admin_api_required
+def api_send_message(admin_user):
     data = request.get_json(silent=True) or {}
-    user_id = data.get("user_id")
     text = (data.get("text") or "").strip()
-    custom_emoji_id = (data.get("custom_emoji_id") or "").strip()
     reply_to = data.get("reply_to")
+    custom_emoji_id = (str(data.get("custom_emoji_id") or "").strip()) or None
+    try:
+        user_id = int(data.get("user_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Invalid user_id"}), 400
 
-    if not user_id or not text:
-        return jsonify({"ok": False, "error": "user_id and text required"}), 400
-    if not bot_app:
-        return jsonify({"ok": False, "error": "Bot not initialized"}), 503
+    if not text:
+        return jsonify({"ok": False, "error": "Empty text"}), 400
 
     reply_tg_id = None
     if isinstance(reply_to, dict) and reply_to.get("tg_msg_id"):
         try:
             reply_tg_id = int(reply_to["tg_msg_id"])
-        except Exception:
+        except (TypeError, ValueError):
             reply_tg_id = None
 
-    ce_entities = build_custom_emoji_entities(text, custom_emoji_id) if custom_emoji_id else None
+    tg_entities = None
+    if custom_emoji_id:
+        first_char = text[:2] if len(text) >= 2 else text
+        offset = 0
+        length = len(first_char.encode("utf-16-le")) // 2
+        tg_entities = [MessageEntity(type="custom_emoji", offset=offset, length=length, custom_emoji_id=custom_emoji_id)]
 
     async def _send():
-        kwargs = {"chat_id": int(user_id), "text": text}
-        if ce_entities:
-            kwargs["entities"] = ce_entities
-        if reply_tg_id:
-            kwargs["reply_to_message_id"] = reply_tg_id
         try:
-            return await bot_app.bot.send_message(**kwargs)
+            return await bot_app.bot.send_message(
+                chat_id=user_id,
+                text=text,
+                entities=tg_entities,
+                reply_to_message_id=reply_tg_id if reply_tg_id else None,
+            )
         except BadRequest:
-            kwargs.pop("reply_to_message_id", None)
-            return await bot_app.bot.send_message(**kwargs)
+            return await bot_app.bot.send_message(
+                chat_id=user_id,
+                text=text,
+                reply_to_message_id=reply_tg_id if reply_tg_id else None,
+            )
 
     try:
         sent = run_on_bot_loop(_send(), timeout=15)
     except Exception as e:
-        logger.error(f"MiniApp send error to {user_id}: {e}")
+        logger.error(f"Failed to deliver Mini App reply to {user_id}: {e}")
         return jsonify({"ok": False, "error": "Telegram delivery failed"}), 500
 
     saved = save_support_message(
-        user_id=int(user_id),
+        user_id=user_id,
         sender="admin",
         text=text,
-        reply_to=reply_to if isinstance(reply_to, dict) else None,
+        reply_to=reply_to if reply_to else None,
         msg_type="text",
         tg_msg_id=sent.message_id if sent else None,
-        entities=serialize_entities(ce_entities),
+        entities=serialize_entities(tg_entities),
     )
     return jsonify({"ok": True, "message": serialize_chat_msg(saved)})
 
 
 @app.route("/api/send-sticker", methods=["POST"])
-def api_send_sticker():
-    if not _get_authed_admin():
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-
+@admin_api_required
+def api_send_sticker(admin_user):
     data = request.get_json(silent=True) or {}
-    user_id = data.get("user_id")
-    file_id = (data.get("file_id") or "").strip()
+    sticker_file_id = (data.get("file_id") or "").strip()
     emoji_label = (data.get("emoji") or "✨").strip()
     reply_to = data.get("reply_to")
+    try:
+        user_id = int(data.get("user_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Invalid user_id"}), 400
 
-    if not user_id or not file_id:
+    if not user_id or not sticker_file_id:
         return jsonify({"ok": False, "error": "user_id and file_id required"}), 400
-    if not bot_app:
-        return jsonify({"ok": False, "error": "Bot not initialized"}), 503
 
     reply_tg_id = None
     if isinstance(reply_to, dict) and reply_to.get("tg_msg_id"):
         try:
             reply_tg_id = int(reply_to["tg_msg_id"])
-        except Exception:
+        except (TypeError, ValueError):
             reply_tg_id = None
 
-    async def _send_stk():
-        kwargs = {"chat_id": int(user_id), "sticker": file_id}
-        if reply_tg_id:
-            kwargs["reply_to_message_id"] = reply_tg_id
+    async def _send_st():
         try:
-            return await bot_app.bot.send_sticker(**kwargs)
+            return await bot_app.bot.send_sticker(
+                chat_id=user_id,
+                sticker=sticker_file_id,
+                reply_to_message_id=reply_tg_id if reply_tg_id else None,
+            )
         except BadRequest:
-            kwargs.pop("reply_to_message_id", None)
-            return await bot_app.bot.send_sticker(**kwargs)
+            return await bot_app.bot.send_sticker(chat_id=user_id, sticker=sticker_file_id)
 
     try:
-        sent = run_on_bot_loop(_send_stk(), timeout=15)
-        saved = save_support_message(
-            user_id=int(user_id),
-            sender="admin",
-            text=emoji_label,
-            reply_to=reply_to if isinstance(reply_to, dict) else None,
-            msg_type="sticker",
-            file_id=file_id,
-            mime_type="image/webp",
-            tg_msg_id=sent.message_id if sent else None,
-        )
-        return jsonify({"ok": True, "message": serialize_chat_msg(saved)})
+        sent = run_on_bot_loop(_send_st(), timeout=15)
     except Exception as e:
-        logger.warning(f"Sticker send fallback to text for {user_id}: {e}")
-        saved = save_support_message(
-            user_id=int(user_id),
-            sender="admin",
-            text=emoji_label,
-            reply_to=reply_to if isinstance(reply_to, dict) else None,
-            msg_type="text",
-        )
-        return jsonify({"ok": True, "message": serialize_chat_msg(saved)})
+        logger.error(f"Failed to send sticker to {user_id}: {e}")
+        return jsonify({"ok": False, "error": "Sticker delivery failed"}), 500
+
+    saved = save_support_message(
+        user_id=user_id,
+        sender="admin",
+        text=emoji_label,
+        reply_to=reply_to,
+        msg_type="sticker",
+        file_id=sticker_file_id,
+        mime_type="image/webp",
+        tg_msg_id=sent.message_id if sent else None,
+    )
+    return jsonify({"ok": True, "message": serialize_chat_msg(saved)})
 
 
 @app.route("/api/send-media", methods=["POST"])
-def api_send_media():
-    if not _get_authed_admin():
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+@admin_api_required
+def api_send_media(admin_user):
+    try:
+        user_id = int(request.form.get("user_id", 0))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Invalid user_id"}), 400
 
-    user_id_raw = request.form.get("user_id")
-    kind = (request.form.get("kind") or "auto").strip().lower()
     caption = (request.form.get("caption") or "").strip()
-    custom_emoji_id = (request.form.get("custom_emoji_id") or "").strip()
+    kind = (request.form.get("kind") or "auto").strip().lower()
     reply_raw = request.form.get("reply_to")
+    reply_to = json.loads(reply_raw) if reply_raw else None
 
-    files_list = request.files.getlist("files")
-    if not files_list and request.files.get("file"):
-        files_list = [request.files["file"]]
-
-    if not user_id_raw or not files_list:
-        return jsonify({"ok": False, "error": "user_id and file(s) required"}), 400
-    if not bot_app:
-        return jsonify({"ok": False, "error": "Bot not initialized"}), 503
-
-    user_id = int(user_id_raw)
-    reply_to = None
     reply_tg_id = None
-    if reply_raw:
+    if isinstance(reply_to, dict) and reply_to.get("tg_msg_id"):
         try:
-            reply_to = json.loads(reply_raw)
-            if isinstance(reply_to, dict) and reply_to.get("tg_msg_id"):
-                reply_tg_id = int(reply_to["tg_msg_id"])
-        except Exception:
-            reply_to = None
+            reply_tg_id = int(reply_to["tg_msg_id"])
+        except (TypeError, ValueError):
+            reply_tg_id = None
 
-    cap_entities = build_custom_emoji_entities(caption, custom_emoji_id) if (caption and custom_emoji_id) else None
+    upload = request.files.get("file")
+    if not user_id or not upload:
+        return jsonify({"ok": False, "error": "user_id and file required"}), 400
 
-    prepared_items = []
-    for f_obj in files_list:
-        raw_bytes = f_obj.read()
-        if not raw_bytes:
-            continue
-        filename = f_obj.filename or "upload.bin"
-        mime_type = f_obj.mimetype or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    raw_bytes = upload.read()
+    filename = upload.filename or "file"
+    mime_type = upload.mimetype or "application/octet-stream"
 
-        item_kind = kind
-        if item_kind in ("auto", "gallery"):
-            if mime_type.startswith("image/"):
-                item_kind = "photo"
-            elif mime_type.startswith("video/"):
-                item_kind = "video"
-            elif mime_type.startswith("audio/"):
-                item_kind = "audio"
-            else:
-                item_kind = "document"
+    if kind == "auto":
+        if mime_type.startswith("image/"):
+            kind = "photo"
+        elif mime_type.startswith("video/"):
+            kind = "video"
+        elif mime_type.startswith("audio/"):
+            kind = "audio"
+        else:
+            kind = "document"
 
-        prepared_items.append({
-            "bytes": raw_bytes,
-            "filename": filename,
-            "mime_type": mime_type,
-            "kind": item_kind,
-        })
-
-    if not prepared_items:
-        return jsonify({"ok": False, "error": "Empty file(s)"}), 400
-
-    if len(prepared_items) > 1:
-        album_id = f"album_{int(time.time() * 1000)}"
-
-        async def _send_album():
-            media_group = []
-            for idx, it in enumerate(prepared_items):
-                bio = BytesIO(it["bytes"])
-                bio.name = it["filename"]
-                c_txt = caption if idx == 0 and caption else None
-                c_ent = cap_entities if idx == 0 and cap_entities else None
-                if it["kind"] == "photo":
-                    media_group.append(InputMediaPhoto(media=bio, caption=c_txt, caption_entities=c_ent))
-                elif it["kind"] == "video":
-                    media_group.append(InputMediaVideo(media=bio, caption=c_txt, caption_entities=c_ent))
-                elif it["kind"] == "audio":
-                    media_group.append(InputMediaAudio(media=bio, caption=c_txt, caption_entities=c_ent))
-                else:
-                    media_group.append(InputMediaDocument(media=bio, caption=c_txt, caption_entities=c_ent))
-
-            kwargs = {"chat_id": user_id, "media": media_group}
-            if reply_tg_id:
-                kwargs["reply_to_message_id"] = reply_tg_id
-            try:
-                return await bot_app.bot.send_media_group(**kwargs)
-            except BadRequest:
-                kwargs.pop("reply_to_message_id", None)
-                return await bot_app.bot.send_media_group(**kwargs)
-
-        try:
-            sent_list = run_on_bot_loop(_send_album(), timeout=45)
-        except Exception as e:
-            logger.error(f"Album send error to {user_id}: {e}")
-            return jsonify({"ok": False, "error": "Telegram gallery delivery failed"}), 500
-
-        last_saved = None
-        for idx, it in enumerate(prepared_items):
-            sent_m = sent_list[idx] if sent_list and idx < len(sent_list) else None
-            saved_fid = None
-            if sent_m:
-                if sent_m.photo:
-                    saved_fid = sent_m.photo[-1].file_id
-                elif sent_m.video:
-                    saved_fid = sent_m.video.file_id
-                elif sent_m.audio:
-                    saved_fid = sent_m.audio.file_id
-                elif sent_m.document:
-                    saved_fid = sent_m.document.file_id
-
-            saved_doc = save_support_message(
-                user_id=user_id,
-                sender="admin",
-                text=(caption if idx == 0 else "") or (it["filename"] if it["kind"] == "document" else ""),
-                reply_to=reply_to if idx == 0 else None,
-                msg_type=it["kind"],
-                file_id=saved_fid,
-                mime_type=it["mime_type"],
-                tg_msg_id=sent_m.message_id if sent_m else None,
-                entities=serialize_entities(cap_entities) if (idx == 0 and caption) else None,
-                album_id=album_id,
-                update_chat_summary=(idx == len(prepared_items) - 1),
-            )
-            last_saved = saved_doc
-
-        return jsonify({"ok": True, "message": serialize_chat_msg(last_saved)})
-
-    one = prepared_items[0]
-    raw_bytes = one["bytes"]
-    filename = one["filename"]
-    mime_type = one["mime_type"]
-    item_kind = one["kind"]
-
-    async def _send_single():
-        bio = BytesIO(raw_bytes)
+    async def _send_media():
+        bio = io.BytesIO(raw_bytes)
         bio.name = filename
-        kwargs = {}
-        if caption:
-            kwargs["caption"] = caption
-        if cap_entities:
-            kwargs["caption_entities"] = cap_entities
+        kwargs = {
+            "chat_id": user_id,
+            "caption": caption or None,
+        }
         if reply_tg_id:
             kwargs["reply_to_message_id"] = reply_tg_id
 
         try:
-            if item_kind == "photo":
-                return await bot_app.bot.send_photo(chat_id=user_id, photo=bio, **kwargs)
-            if item_kind == "video":
-                return await bot_app.bot.send_video(chat_id=user_id, video=bio, **kwargs)
-            if item_kind == "voice":
-                return await bot_app.bot.send_voice(chat_id=user_id, voice=bio, **kwargs)
-            if item_kind == "audio":
-                return await bot_app.bot.send_audio(chat_id=user_id, audio=bio, **kwargs)
-            return await bot_app.bot.send_document(chat_id=user_id, document=bio, **kwargs)
+            if kind == "photo":
+                return await bot_app.bot.send_photo(photo=bio, **kwargs)
+            if kind == "video":
+                return await bot_app.bot.send_video(video=bio, **kwargs)
+            if kind == "voice":
+                return await bot_app.bot.send_voice(voice=bio, **kwargs)
+            if kind == "audio":
+                return await bot_app.bot.send_audio(audio=bio, **kwargs)
+            return await bot_app.bot.send_document(document=bio, **kwargs)
         except BadRequest:
             kwargs.pop("reply_to_message_id", None)
-            kwargs.pop("caption_entities", None)
             bio.seek(0)
-            if item_kind == "photo":
-                return await bot_app.bot.send_photo(chat_id=user_id, photo=bio, **kwargs)
-            if item_kind == "video":
-                return await bot_app.bot.send_video(chat_id=user_id, video=bio, **kwargs)
-            if item_kind == "voice":
-                return await bot_app.bot.send_voice(chat_id=user_id, voice=bio, **kwargs)
-            if item_kind == "audio":
-                return await bot_app.bot.send_audio(chat_id=user_id, audio=bio, **kwargs)
-            return await bot_app.bot.send_document(chat_id=user_id, document=bio, **kwargs)
+            if kind == "photo":
+                return await bot_app.bot.send_photo(photo=bio, **kwargs)
+            if kind == "video":
+                return await bot_app.bot.send_video(video=bio, **kwargs)
+            if kind == "voice":
+                return await bot_app.bot.send_voice(voice=bio, **kwargs)
+            if kind == "audio":
+                return await bot_app.bot.send_audio(audio=bio, **kwargs)
+            return await bot_app.bot.send_document(document=bio, **kwargs)
 
     try:
-        sent = run_on_bot_loop(_send_single(), timeout=30)
+        sent = run_on_bot_loop(_send_media(), timeout=30)
     except Exception as e:
         logger.error(f"Media send error to {user_id}: {e}")
         return jsonify({"ok": False, "error": "Telegram media delivery failed"}), 500
@@ -846,13 +608,12 @@ def api_send_media():
     saved = save_support_message(
         user_id=user_id,
         sender="admin",
-        text=caption or (filename if item_kind == "document" else ""),
+        text=caption or (filename if kind == "document" else ""),
         reply_to=reply_to,
-        msg_type=item_kind,
+        msg_type=kind,
         file_id=saved_file_id,
         mime_type=mime_type,
         tg_msg_id=sent.message_id if sent else None,
-        entities=serialize_entities(cap_entities) if caption else None,
     )
     return jsonify({"ok": True, "message": serialize_chat_msg(saved)})
 
@@ -868,30 +629,23 @@ def keep_alive():
 
 
 # ------------------------------------------------------------------
-# HELPER: Cached Live Active Admin Channels (Fast & Non-Blocking)
+# HELPER: Get Live Active Admin Channels Only (Removes Left/Kicked)
 # ------------------------------------------------------------------
-async def get_live_active_channels(bot, force_refresh=False):
-    now = time.monotonic()
-    if not force_refresh and _channel_cache["items"] and now < _channel_cache["expires_at"]:
-        return _channel_cache["items"]
-
+async def get_live_active_channels(bot):
     all_channels = list(channels_collection.find({}))
+    valid_channels = []
 
-    async def check_ch(ch):
+    for ch in all_channels:
         ch_id = ch["chat_id"]
         try:
             member = await bot.get_chat_member(chat_id=ch_id, user_id=bot.id)
             if member.status in ("administrator", "creator"):
-                return ch
-            channels_collection.delete_one({"chat_id": ch_id})
+                valid_channels.append(ch)
+            else:
+                channels_collection.delete_one({"chat_id": ch_id})
         except Exception:
             channels_collection.delete_one({"chat_id": ch_id})
-        return None
 
-    checked = await asyncio.gather(*(check_ch(c) for c in all_channels))
-    valid_channels = [c for c in checked if c is not None]
-    _channel_cache["items"] = valid_channels
-    _channel_cache["expires_at"] = now + 30.0
     return valid_channels
 
 
@@ -905,7 +659,7 @@ async def setup_bot_commands(application):
         ]
         await application.bot.set_my_commands(
             commands=user_commands,
-            scope=BotCommandScopeDefault(),
+            scope=BotCommandScopeDefault()
         )
 
         admin_commands = [
@@ -919,22 +673,22 @@ async def setup_bot_commands(application):
             BotCommand("quiz", "🧩 channel ya User's ko quiz bhejne ke liye ✅"),
             BotCommand("poll", "📊 channel ya User's ko poll bhejne ke liye ✅"),
             BotCommand("stats", "📊 View Bot Statistics dekhne ke liye ✅"),
-            BotCommand("del", "🗑 channel pe dale kishi prediction ko delete karne ke liye 🟢"),
+            BotCommand("del", "🗑 channel pe dale kishi prediction ko delete karne ke liye 🟢")
         ]
 
         for admin_id in ADMIN_USER_IDS:
             try:
                 await application.bot.set_my_commands(
                     commands=admin_commands,
-                    scope=BotCommandScopeChat(chat_id=admin_id),
+                    scope=BotCommandScopeChat(chat_id=admin_id)
                 )
                 if MINIAPP_URL:
                     await application.bot.set_chat_menu_button(
                         chat_id=admin_id,
                         menu_button=MenuButtonWebApp(
                             text="CHATS",
-                            web_app=WebAppInfo(url=MINIAPP_URL),
-                        ),
+                            web_app=WebAppInfo(url=MINIAPP_URL)
+                        )
                     )
                 logger.info(f"✅ Exact Admin Menu Commands applied for Admin ID: {admin_id}")
             except Exception as err:
@@ -973,7 +727,7 @@ def get_welcome_settings():
         default_settings = {
             "_id": "welcome_config",
             "custom_start_msgs": [],
-            "custom_join_msgs": [],
+            "custom_join_msgs": []
         }
         settings_collection.insert_one(default_settings)
         return default_settings
@@ -984,7 +738,7 @@ def update_welcome_setting(key_dict):
     settings_collection.update_one(
         {"_id": "welcome_config"},
         {"$set": key_dict},
-        upsert=True,
+        upsert=True
     )
 
 
@@ -1030,16 +784,16 @@ def parse_buttons_text(raw_text):
             icon_val = None
 
             if "| style" in line.lower():
-                parts_s = re.split(r"\|\s*style\s*:", line, flags=re.IGNORECASE)
+                parts_s = re.split(r'\|\s*style\s*:', line, flags=re.IGNORECASE)
                 style_val = parts_s[1].strip().split()[0].strip()
                 line = parts_s[0].strip()
 
             if "| icon" in line.lower():
-                parts_i = re.split(r"\|\s*icon\s*:", line, flags=re.IGNORECASE)
+                parts_i = re.split(r'\|\s*icon\s*:', line, flags=re.IGNORECASE)
                 icon_val = parts_i[1].strip().split()[0].strip(" []")
                 line = parts_i[0].strip()
 
-            cleaned_line = re.sub(r"button\s*\d+\s*:", "", line, flags=re.IGNORECASE).strip()
+            cleaned_line = re.sub(r'button\s*\d+\s*:', '', line, flags=re.IGNORECASE).strip()
 
             subparts = cleaned_line.rsplit("http", 1)
             if len(subparts) == 2:
@@ -1050,7 +804,7 @@ def parse_buttons_text(raw_text):
                         "text": label_part,
                         "url": link_part,
                         "style": style_val,
-                        "icon_id": icon_val,
+                        "icon_id": icon_val
                     })
 
     return buttons, target
@@ -1069,23 +823,14 @@ async def safe_call(coro_factory, retries: int = 3):
             raise
         except Exception as e:
             logger.warning(f"Transient error: {e}. Retrying... (Attempt {attempt+1}/{retries})")
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2)
     return await coro_factory()
 
 
 # ------------------------------------------------------------------
 # RAW NATIVE ENGINE (PRESERVES ANIMATED CUSTOM EMOJIS FULLY)
 # ------------------------------------------------------------------
-async def send_clean_with_entities(
-    bot,
-    chat_id,
-    message,
-    reply_to_channel_msg_id=None,
-    message_thread_id=None,
-    custom_reply_markup=None,
-    override_text=None,
-    override_caption=None,
-):
+async def send_clean_with_entities(bot, chat_id, message, reply_to_channel_msg_id=None, message_thread_id=None, custom_reply_markup=None, override_text=None, override_caption=None):
     reply_markup_to_use = custom_reply_markup if custom_reply_markup is not None else message.reply_markup
 
     if message.poll:
@@ -1113,52 +858,36 @@ async def send_clean_with_entities(
         if message.text:
             async def _send_txt():
                 return await bot.send_message(
-                    chat_id=chat_id,
-                    text=override_text,
-                    entities=message.entities,
-                    reply_to_message_id=reply_to_channel_msg_id,
-                    message_thread_id=message_thread_id,
-                    reply_markup=reply_markup_to_use,
-                    disable_web_page_preview=False,
+                    chat_id=chat_id, text=override_text, entities=message.entities,
+                    reply_to_message_id=reply_to_channel_msg_id, message_thread_id=message_thread_id,
+                    reply_markup=reply_markup_to_use, disable_web_page_preview=False
                 )
             return await safe_call(_send_txt)
 
         if message.photo:
             async def _send_ph():
                 return await bot.send_photo(
-                    chat_id=chat_id,
-                    photo=message.photo[-1].file_id,
-                    caption=override_caption,
-                    caption_entities=message.caption_entities,
-                    reply_to_message_id=reply_to_channel_msg_id,
-                    message_thread_id=message_thread_id,
-                    reply_markup=reply_markup_to_use,
+                    chat_id=chat_id, photo=message.photo[-1].file_id, caption=override_caption,
+                    caption_entities=message.caption_entities, reply_to_message_id=reply_to_channel_msg_id,
+                    message_thread_id=message_thread_id, reply_markup=reply_markup_to_use
                 )
             return await safe_call(_send_ph)
 
         if message.video:
             async def _send_vid():
                 return await bot.send_video(
-                    chat_id=chat_id,
-                    video=message.video.file_id,
-                    caption=override_caption,
-                    caption_entities=message.caption_entities,
-                    reply_to_message_id=reply_to_channel_msg_id,
-                    message_thread_id=message_thread_id,
-                    reply_markup=reply_markup_to_use,
+                    chat_id=chat_id, video=message.video.file_id, caption=override_caption,
+                    caption_entities=message.caption_entities, reply_to_message_id=reply_to_channel_msg_id,
+                    message_thread_id=message_thread_id, reply_markup=reply_markup_to_use
                 )
             return await safe_call(_send_vid)
 
         if message.document:
             async def _send_doc():
                 return await bot.send_document(
-                    chat_id=chat_id,
-                    document=message.document.file_id,
-                    caption=override_caption,
-                    caption_entities=message.caption_entities,
-                    reply_to_message_id=reply_to_channel_msg_id,
-                    message_thread_id=message_thread_id,
-                    reply_markup=reply_markup_to_use,
+                    chat_id=chat_id, document=message.document.file_id, caption=override_caption,
+                    caption_entities=message.caption_entities, reply_to_message_id=reply_to_channel_msg_id,
+                    message_thread_id=message_thread_id, reply_markup=reply_markup_to_use
                 )
             return await safe_call(_send_doc)
 
@@ -1166,13 +895,9 @@ async def send_clean_with_entities(
             file_id = message.audio.file_id if message.audio else message.voice.file_id
             async def _send_aud():
                 return await bot.send_audio(
-                    chat_id=chat_id,
-                    audio=file_id,
-                    caption=override_caption,
-                    caption_entities=message.caption_entities,
-                    reply_to_message_id=reply_to_channel_msg_id,
-                    message_thread_id=message_thread_id,
-                    reply_markup=reply_markup_to_use,
+                    chat_id=chat_id, audio=file_id, caption=override_caption,
+                    caption_entities=message.caption_entities, reply_to_message_id=reply_to_channel_msg_id,
+                    message_thread_id=message_thread_id, reply_markup=reply_markup_to_use
                 )
             return await safe_call(_send_aud)
 
@@ -1183,7 +908,7 @@ async def send_clean_with_entities(
             message_id=message.message_id,
             reply_to_message_id=reply_to_channel_msg_id,
             message_thread_id=message_thread_id,
-            reply_markup=reply_markup_to_use,
+            reply_markup=reply_markup_to_use
         )
     return await safe_call(_native_copy)
 
@@ -1204,19 +929,7 @@ async def send_media_group_intact(bot, target_chat_id, messages_list, message_th
             file_id = msg.get("file_id")
             m_type = msg.get("type")
         else:
-            file_id = (
-                msg.photo[-1].file_id
-                if msg.photo
-                else (
-                    msg.video.file_id
-                    if msg.video
-                    else (
-                        msg.document.file_id
-                        if msg.document
-                        else (msg.audio.file_id if msg.audio else (msg.voice.file_id if msg.voice else None))
-                    )
-                )
-            )
+            file_id = msg.photo[-1].file_id if msg.photo else (msg.video.file_id if msg.video else (msg.document.file_id if msg.document else (msg.audio.file_id if msg.audio else (msg.voice.file_id if msg.voice else None))))
             m_type = "photo" if msg.photo else ("video" if msg.video else ("document" if msg.document else "audio"))
 
         if not file_id:
@@ -1242,11 +955,7 @@ async def send_media_group_intact(bot, target_chat_id, messages_list, message_th
         if markup_to_use and sent_group:
             try:
                 last_sent_msg = sent_group[-1]
-                await bot.edit_message_reply_markup(
-                    chat_id=target_chat_id,
-                    message_id=last_sent_msg.message_id,
-                    reply_markup=markup_to_use,
-                )
+                await bot.edit_message_reply_markup(chat_id=target_chat_id, message_id=last_sent_msg.message_id, reply_markup=markup_to_use)
             except Exception:
                 pass
         return sent_group
@@ -1275,7 +984,7 @@ async def deliver_custom_message_list(bot, target_chat_id, user_first_name, cust
                         text=text_content,
                         entities=entities,
                         reply_markup=markup,
-                        parse_mode="Markdown" if not entities else None,
+                        parse_mode="Markdown" if not entities else None
                     )
                 elif msg_type == "photo":
                     await bot.send_photo(chat_id=target_chat_id, photo=file_id, caption=caption, caption_entities=entities, reply_markup=markup)
@@ -1288,7 +997,7 @@ async def deliver_custom_message_list(bot, target_chat_id, user_first_name, cust
                 elif msg_type == "voice":
                     await bot.send_voice(chat_id=target_chat_id, voice=file_id, caption=caption, caption_entities=entities, reply_markup=markup)
 
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.3)
         except Exception as e:
             logger.error(f"Error delivering custom message item: {e}")
 
@@ -1311,14 +1020,12 @@ async def track_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "username": chat.username,
                 "welcome_enabled": True,
                 "prediction_enabled": True,
-                "auto_accept_enabled": True,
+                "auto_accept_enabled": True
             }},
             upsert=True,
         )
-        _channel_cache["expires_at"] = 0.0
     elif new_status in ("left", "kicked", "member"):
         channels_collection.delete_one({"chat_id": chat.id})
-        _channel_cache["expires_at"] = 0.0
 
 
 # ------------------------------------------------------------------
@@ -1336,10 +1043,12 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
     if auto_accept:
         try:
             await request_obj.approve()
+            logger.info(f"✅ Approved join request for {request_obj.from_user.id} in {request_obj.chat.title}")
         except Exception as e:
             logger.error(f"Failed to approve join request in {chat_id}: {e}")
 
     if ch_doc and not ch_doc.get("welcome_enabled", True):
+        logger.info(f"🚫 Auto-welcome disabled for channel {request_obj.chat.title} ({chat_id})")
         return
 
     user = request_obj.from_user
@@ -1355,21 +1064,25 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
     custom_join_msgs = settings.get("custom_join_msgs", [])
     if custom_join_msgs:
         await deliver_custom_message_list(context.bot, user.id, user_first_name, custom_join_msgs)
-    elif settings.get("video_id"):
-        try:
-            vid_cap = (settings.get("video_caption") or "").replace("{name}", f"**{user_first_name}**")
-            vid_entities = deserialize_entities(settings.get("video_entities"))
-            vid_markup = build_inline_keyboard(settings.get("video_buttons"))
+    else:
+        if settings.get("video_id"):
+            try:
+                vid_cap = settings.get("video_caption") or ""
+                vid_cap = vid_cap.replace("{name}", f"**{user_first_name}**")
+                vid_entities = deserialize_entities(settings.get("video_entities"))
+                vid_markup = build_inline_keyboard(settings.get("video_buttons"))
 
-            await context.bot.send_video(
-                chat_id=user.id,
-                video=settings["video_id"],
-                caption=vid_cap if vid_cap else None,
-                caption_entities=vid_entities,
-                reply_markup=vid_markup,
-            )
-        except Exception as e:
-            logger.error(f"Error sending video to {user.id}: {e}")
+                await context.bot.send_video(
+                    chat_id=user.id,
+                    video=settings["video_id"],
+                    caption=vid_cap if vid_cap else None,
+                    caption_entities=vid_entities,
+                    reply_markup=vid_markup
+                )
+            except Exception as e:
+                logger.error(f"Error sending video to {user.id}: {e}")
+
+    logger.info(f"✅ Auto-welcome delivered to {user.first_name} ({user.id}) for channel {request_obj.chat.title}")
 
 
 # ------------------------------------------------------------------
@@ -1389,7 +1102,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if ch:
             current_st = ch.get("auto_accept_enabled", True)
             channels_collection.update_one({"chat_id": ch_id}, {"$set": {"auto_accept_enabled": not current_st}})
-            _channel_cache["expires_at"] = 0.0
             await show_join_request_channels_menu(query, context, is_edit=True)
         return
 
@@ -1399,7 +1111,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if ch:
             current_st = ch.get("welcome_enabled", True)
             channels_collection.update_one({"chat_id": ch_id}, {"$set": {"welcome_enabled": not current_st}})
-            _channel_cache["expires_at"] = 0.0
             await show_welcome_channels_menu(query, context, is_edit=True)
         return
 
@@ -1409,7 +1120,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if ch:
             current_st = ch.get("prediction_enabled", True)
             channels_collection.update_one({"chat_id": ch_id}, {"$set": {"prediction_enabled": not current_st}})
-            _channel_cache["expires_at"] = 0.0
             await show_prediction_channels_menu(query, context, is_edit=True)
         return
 
@@ -1429,7 +1139,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 # Interactive Channel Selectors Helper Functions
 # ------------------------------------------------------------------
 async def show_join_request_channels_menu(target_obj, context, is_edit=False):
-    all_channels = await get_live_active_channels(context.bot, force_refresh=True)
+    all_channels = await get_live_active_channels(context.bot)
     if not all_channels:
         msg = "⚠️ Kisi channel me bot Admin nahi hai!"
         if is_edit:
@@ -1443,7 +1153,8 @@ async def show_join_request_channels_menu(target_obj, context, is_edit=False):
         title = ch.get("title", f"Channel {ch['chat_id']}")
         is_enabled = ch.get("auto_accept_enabled", True)
         status_str = "⚡ Auto-Accept: ON" if is_enabled else "🛑 Auto-Accept: OFF (Manual)"
-        keyboard.append([InlineKeyboardButton(f"{title} | {status_str}", callback_data=f"toggle_accept_{ch['chat_id']}")])
+        btn_text = f"{title} | {status_str}"
+        keyboard.append([InlineKeyboardButton(btn_text, callback_data=f"toggle_accept_{ch['chat_id']}")])
 
     markup = InlineKeyboardMarkup(keyboard)
     text = (
@@ -1458,7 +1169,7 @@ async def show_join_request_channels_menu(target_obj, context, is_edit=False):
 
 
 async def show_welcome_channels_menu(target_obj, context, is_edit=False):
-    all_channels = await get_live_active_channels(context.bot, force_refresh=True)
+    all_channels = await get_live_active_channels(context.bot)
     if not all_channels:
         msg = "⚠️ Kisi channel me bot Admin nahi hai!"
         if is_edit:
@@ -1472,7 +1183,8 @@ async def show_welcome_channels_menu(target_obj, context, is_edit=False):
         title = ch.get("title", f"Channel {ch['chat_id']}")
         is_enabled = ch.get("welcome_enabled", True)
         status_icon = "✅" if is_enabled else "❌"
-        keyboard.append([InlineKeyboardButton(f"{status_icon} {title}", callback_data=f"toggle_wel_{ch['chat_id']}")])
+        btn_text = f"{status_icon} {title}"
+        keyboard.append([InlineKeyboardButton(btn_text, callback_data=f"toggle_wel_{ch['chat_id']}")])
 
     markup = InlineKeyboardMarkup(keyboard)
     text = "⚙️ **AUTO-WELCOME CHANNEL SETTINGS**\n\nJis channel me Auto-Welcome ON rakhna hai uspar ✅ click karein, jisme OFF rakhna hai uspar ❌ click karein:"
@@ -1483,7 +1195,7 @@ async def show_welcome_channels_menu(target_obj, context, is_edit=False):
 
 
 async def show_prediction_channels_menu(target_obj, context, is_edit=False):
-    all_channels = await get_live_active_channels(context.bot, force_refresh=True)
+    all_channels = await get_live_active_channels(context.bot)
     if not all_channels:
         msg = "⚠️ Kisi channel me bot Admin nahi hai!"
         if is_edit:
@@ -1497,7 +1209,8 @@ async def show_prediction_channels_menu(target_obj, context, is_edit=False):
         title = ch.get("title", f"Channel {ch['chat_id']}")
         is_enabled = ch.get("prediction_enabled", True)
         status_icon = "✅" if is_enabled else "❌"
-        keyboard.append([InlineKeyboardButton(f"{status_icon} {title}", callback_data=f"toggle_pred_{ch['chat_id']}")])
+        btn_text = f"{status_icon} {title}"
+        keyboard.append([InlineKeyboardButton(btn_text, callback_data=f"toggle_pred_{ch['chat_id']}")])
 
     markup = InlineKeyboardMarkup(keyboard)
     text = "📢 **PREDICTION MODE CHANNEL SETTINGS**\n\nPrediction Mode Active hai! Jinn channels par message post hona chahiye wahan ✅ select rakhein:"
@@ -1528,7 +1241,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await context.bot.set_chat_menu_button(
                 chat_id=user.id,
-                menu_button=MenuButtonWebApp(text="CHATS", web_app=WebAppInfo(url=MINIAPP_URL)),
+                menu_button=MenuButtonWebApp(text="CHATS", web_app=WebAppInfo(url=MINIAPP_URL))
             )
         except Exception as e:
             logger.error(f"Menu button error: {e}")
@@ -1591,10 +1304,7 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user.id not in ADMIN_USER_IDS:
         return
     admin_modes[user.id] = "user"
-    await update.message.reply_text(
-        "👥 **User Broadcast Mode Active!**\n\nAb aap jo bhi message DM me bhejenge, woh **Channels me nahi jayega**, sirf Bot ke **Users** ko private chat me jayega.",
-        parse_mode="Markdown",
-    )
+    await update.message.reply_text("👥 **User Broadcast Mode Active!**\n\nAb aap jo bhi message DM me bhejenge, woh **Channels me nahi jayega**, sirf Bot ke **Users** ko private chat me jayega.", parse_mode="Markdown")
 
 
 async def welcome_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1619,7 +1329,7 @@ async def quiz_poll_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg_text = update.message.text.strip()
     cmd = "/quiz" if msg_text.lower().startswith("/quiz") else "/poll"
 
-    content = msg_text[len(cmd) :].strip()
+    content = msg_text[len(cmd):].strip()
     if not content:
         await update.message.reply_text(f"⚠️ Usage:\n`{cmd} Question | Option 1 | Option 2`", parse_mode="Markdown")
         return
@@ -1630,7 +1340,7 @@ async def quiz_poll_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines = [line.strip() for line in content.split("\n") if line.strip()]
         parts = []
         for line in lines:
-            cleaned = re.sub(r"^(Question\s*[-:]*|\d+[\.\)]\s*|Option\s*\d*[-:]*)", "", line, flags=re.IGNORECASE).strip()
+            cleaned = re.sub(r'^(Question\s*[-:]*|\d+[\.\)]\s*|Option\s*\d*[-:]*)', '', line, flags=re.IGNORECASE).strip()
             if cleaned:
                 parts.append(cleaned)
 
@@ -1658,7 +1368,7 @@ async def quiz_poll_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     current_mode = admin_modes.get(user.id, "channel")
 
     if current_mode == "channel":
-        active_channels = [ch for ch in (await get_live_active_channels(context.bot)) if ch.get("prediction_enabled", True) is not False]
+        active_channels = [ch for ch in (await get_live_active_channels(context.bot)) if ch.get("prediction_enabled", True) != False]
         if not active_channels:
             await update.message.reply_text("⚠️ Koi bhi channel Prediction ke liye selected nahi hai!")
             return
@@ -1683,6 +1393,7 @@ async def quiz_poll_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         results = await asyncio.gather(*(send_to_ch(ch) for ch in active_channels))
         success = sum(1 for r in results if r)
+
         prefix_icon = "💡" if is_quiz else "📊"
         msg_type = "Quiz" if is_quiz else "Poll"
         await update.message.reply_text(f"{prefix_icon} {msg_type} broadcasted to {success}/{len(active_channels)} Selected Channels!")
@@ -1711,13 +1422,13 @@ async def quiz_poll_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         poll_kwargs["correct_option_id"] = correct_id
                     await context.bot.send_poll(**poll_kwargs)
                     success += 1
-                    await asyncio.sleep(0.02)
+                    await asyncio.sleep(0.03)
                 except Exception:
                     pass
                 finally:
                     queue.task_done()
 
-        workers = [asyncio.create_task(poll_worker()) for _ in range(16)]
+        workers = [asyncio.create_task(poll_worker()) for _ in range(12)]
         await queue.join()
         for w in workers:
             w.cancel()
@@ -1785,18 +1496,11 @@ async def delete_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ------------------------------------------------------------------
 # Execution Helper for Dynamic Button Broadcast Dispatch
 # ------------------------------------------------------------------
-async def dispatch_broadcast_with_markup(
-    context: ContextTypes.DEFAULT_TYPE,
-    admin_id: int,
-    message,
-    custom_markup,
-    override_text=None,
-    override_caption=None,
-):
+async def dispatch_broadcast_with_markup(context: ContextTypes.DEFAULT_TYPE, admin_id: int, message, custom_markup, override_text=None, override_caption=None):
     current_mode = admin_modes.get(admin_id, "channel")
 
     if current_mode == "channel":
-        active_channels = [ch for ch in (await get_live_active_channels(context.bot)) if ch.get("prediction_enabled", True) is not False]
+        active_channels = [ch for ch in (await get_live_active_channels(context.bot)) if ch.get("prediction_enabled", True) != False]
         if not active_channels:
             await context.bot.send_message(chat_id=admin_id, text="⚠️ Koi bhi channel Prediction ke liye selected nahi hai!")
             return
@@ -1815,13 +1519,8 @@ async def dispatch_broadcast_with_markup(
             reply_to_msg_id = reply_mapping.get(str(ch_id)) if reply_mapping else None
             try:
                 sent_msg = await send_clean_with_entities(
-                    context.bot,
-                    ch_id,
-                    message,
-                    reply_to_channel_msg_id=reply_to_msg_id,
-                    custom_reply_markup=custom_markup,
-                    override_text=override_text,
-                    override_caption=override_caption,
+                    context.bot, ch_id, message, reply_to_channel_msg_id=reply_to_msg_id,
+                    custom_reply_markup=custom_markup, override_text=override_text, override_caption=override_caption
                 )
                 if sent_msg:
                     return str(ch_id), sent_msg.message_id
@@ -1840,13 +1539,10 @@ async def dispatch_broadcast_with_markup(
             mappings_collection.insert_one({
                 "admin_msg_id": message.message_id,
                 "channels": sent_channels,
-                "created_at": datetime.now(timezone.utc),
+                "created_at": datetime.now(timezone.utc)
             })
 
-        await context.bot.send_message(
-            chat_id=admin_id,
-            text=f"📢 Broadcast (With Buttons) sent to {len(sent_channels)}/{len(active_channels)} Selected Channels!",
-        )
+        await context.bot.send_message(chat_id=admin_id, text=f"📢 Broadcast (With Buttons) sent to {len(sent_channels)}/{len(active_channels)} Selected Channels!")
 
     else:
         all_users = list(users_collection.find({"user_id": {"$nin": ADMIN_USER_IDS}}))
@@ -1863,15 +1559,11 @@ async def dispatch_broadcast_with_markup(
                 u_id = await queue.get()
                 try:
                     await send_clean_with_entities(
-                        context.bot,
-                        u_id,
-                        message,
-                        custom_reply_markup=custom_markup,
-                        override_text=override_text,
-                        override_caption=override_caption,
+                        context.bot, u_id, message, custom_reply_markup=custom_markup,
+                        override_text=override_text, override_caption=override_caption
                     )
                     success += 1
-                    await asyncio.sleep(0.02)
+                    await asyncio.sleep(0.03)
                 except (Forbidden, BadRequest):
                     users_collection.delete_one({"user_id": u_id})
                     cleaned_users += 1
@@ -1880,23 +1572,20 @@ async def dispatch_broadcast_with_markup(
                 finally:
                     queue.task_done()
 
-        workers = [asyncio.create_task(broadcast_worker()) for _ in range(16)]
+        workers = [asyncio.create_task(broadcast_worker()) for _ in range(15)]
         await queue.join()
         for w in workers:
             w.cancel()
 
         clean_msg = f" 🗑️ ({cleaned_users} Inactive users cleaned)" if cleaned_users > 0 else ""
-        await context.bot.send_message(
-            chat_id=admin_id,
-            text=f"👥 Broadcast (With Buttons) sent to {success}/{len(all_users)} Users!{clean_msg}",
-        )
+        await context.bot.send_message(chat_id=admin_id, text=f"👥 Broadcast (With Buttons) sent to {success}/{len(all_users)} Users!{clean_msg}")
 
 
 # ------------------------------------------------------------------
 # MEDIA GROUP / ALBUM BATCH DISPATCH WORKER (UNIVERSAL INTACT)
 # ------------------------------------------------------------------
 async def process_media_group_buffer(media_group_id, context):
-    await asyncio.sleep(0.5)
+    await asyncio.sleep(0.8)
     msg_list = media_group_buffers.pop(media_group_id, [])
     if not msg_list:
         return
@@ -1920,11 +1609,7 @@ async def process_media_group_buffer(media_group_id, context):
                 album_items.append(item)
         if album_items:
             admin_start_msg_buffers[user.id].append(album_items)
-            await context.bot.send_message(
-                chat_id=user.id,
-                text=f"📥 Album ({len(album_items)} items) added as a single unit to /start buffer! Aur bhejin ya **`done`** likhein.",
-                parse_mode="Markdown",
-            )
+            await context.bot.send_message(chat_id=user.id, text=f"📥 Album ({len(album_items)} items) added as a single unit to /start buffer! Aur bhejin ya **`done`** likhein.", parse_mode="Markdown")
         return
 
     if user.id in ADMIN_USER_IDS and admin_states.get(user.id) == "awaiting_join_msgs_setup":
@@ -1943,11 +1628,7 @@ async def process_media_group_buffer(media_group_id, context):
                 album_items.append(item)
         if album_items:
             admin_join_msg_buffers[user.id].append(album_items)
-            await context.bot.send_message(
-                chat_id=user.id,
-                text=f"📥 Album ({len(album_items)} items) added as a single unit to Join Request buffer! Aur bhejin ya **`done`** likhein.",
-                parse_mode="Markdown",
-            )
+            await context.bot.send_message(chat_id=user.id, text=f"📥 Album ({len(album_items)} items) added as a single unit to Join Request buffer! Aur bhejin ya **`done`** likhein.", parse_mode="Markdown")
         return
 
     if user.id not in ADMIN_USER_IDS:
@@ -1956,10 +1637,8 @@ async def process_media_group_buffer(media_group_id, context):
             {"$set": {"user_id": user.id, "first_name": user.first_name, "username": user.username}},
             upsert=True,
         )
-        last_prev = "📷 Album"
-        for idx, m in enumerate(msg_list):
+        for m in msg_list:
             m_type, f_id, mime, cap = extract_media_meta(m)
-            last_prev = preview_label(m_type, cap)
             save_support_message(
                 user_id=user.id,
                 sender="user",
@@ -1969,17 +1648,18 @@ async def process_media_group_buffer(media_group_id, context):
                 mime_type=mime,
                 tg_msg_id=m.message_id,
                 entities=serialize_entities(m.entities or m.caption_entities),
-                album_id=f"tg_{media_group_id}",
-                update_chat_summary=(idx == len(msg_list) - 1),
             )
-        await notify_admin_new_message(context.bot, user, last_prev)
         return
 
     if user.id in ADMIN_USER_IDS:
         current_mode = admin_modes.get(user.id, "channel")
         if current_mode == "channel":
-            active_channels = [ch for ch in (await get_live_active_channels(context.bot)) if ch.get("prediction_enabled", True) is not False]
-            await asyncio.gather(*(send_media_group_intact(context.bot, ch["chat_id"], msg_list) for ch in active_channels))
+            active_channels = [ch for ch in (await get_live_active_channels(context.bot)) if ch.get("prediction_enabled", True) != False]
+            for ch in active_channels:
+                try:
+                    await send_media_group_intact(context.bot, ch["chat_id"], msg_list)
+                except Exception as e:
+                    logger.error(f"Failed to post album to channel {ch['chat_id']}: {e}")
             await context.bot.send_message(chat_id=user.id, text=f"📢 Album Broadcast sent to {len(active_channels)} Selected Channels!")
         else:
             all_users = list(users_collection.find({"user_id": {"$nin": ADMIN_USER_IDS}}))
@@ -1988,7 +1668,7 @@ async def process_media_group_buffer(media_group_id, context):
                 try:
                     await send_media_group_intact(context.bot, u["user_id"], msg_list)
                     success += 1
-                    await asyncio.sleep(0.03)
+                    await asyncio.sleep(0.05)
                 except Exception:
                     pass
             await context.bot.send_message(chat_id=user.id, text=f"👥 Album Broadcast sent to {success}/{len(all_users)} Users!")
@@ -2173,12 +1853,8 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
                     clean_caption = pending_msg.caption.replace("/iwantaddbutton", "").strip()
 
                 await dispatch_broadcast_with_markup(
-                    context,
-                    user.id,
-                    pending_msg,
-                    custom_markup,
-                    override_text=clean_text,
-                    override_caption=clean_caption,
+                    context, user.id, pending_msg, custom_markup,
+                    override_text=clean_text, override_caption=clean_caption
                 )
             else:
                 await message.reply_text("⚠️ Buttons format galat tha! Kripya exact format me bhejey.")
@@ -2222,13 +1898,12 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             tg_msg_id=message.message_id,
             entities=serialize_entities(message.entities or message.caption_entities),
         )
-        await notify_admin_new_message(context.bot, user, preview_label(msg_type, msg_content))
         return
 
     current_mode = admin_modes.get(user.id, "channel")
 
     if current_mode == "channel":
-        active_channels = [ch for ch in (await get_live_active_channels(context.bot)) if ch.get("prediction_enabled", True) is not False]
+        active_channels = [ch for ch in (await get_live_active_channels(context.bot)) if ch.get("prediction_enabled", True) != False]
         if not active_channels:
             await message.reply_text("⚠️ Koi bhi channel Prediction ke liye selected nahi hai!")
             return
@@ -2254,7 +1929,6 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             except Exception as e:
                 logger.error(f"Failed to post in channel {ch_id}: {e}")
                 channels_collection.delete_one({"chat_id": ch_id})
-                _channel_cache["expires_at"] = 0.0
             return None
 
         results = await asyncio.gather(*(dispatch_channel(ch) for ch in active_channels))
@@ -2267,7 +1941,7 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             mappings_collection.insert_one({
                 "admin_msg_id": message.message_id,
                 "channels": sent_channels,
-                "created_at": datetime.now(timezone.utc),
+                "created_at": datetime.now(timezone.utc)
             })
 
         await message.reply_text(f"📢 Broadcast sent to {len(sent_channels)}/{len(active_channels)} Selected Channels!")
@@ -2288,7 +1962,7 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
                 try:
                     await send_clean_with_entities(context.bot, u_id, message)
                     success += 1
-                    await asyncio.sleep(0.02)
+                    await asyncio.sleep(0.03)
                 except (Forbidden, BadRequest):
                     users_collection.delete_one({"user_id": u_id})
                     cleaned_users += 1
@@ -2297,7 +1971,7 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
                 finally:
                     queue.task_done()
 
-        workers = [asyncio.create_task(broadcast_worker()) for _ in range(16)]
+        workers = [asyncio.create_task(broadcast_worker()) for _ in range(15)]
         await queue.join()
         for w in workers:
             w.cancel()

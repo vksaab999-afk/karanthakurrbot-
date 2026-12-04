@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import datetime, timezone
 from functools import wraps
 from threading import Thread
@@ -71,13 +72,21 @@ admin_start_msg_buffers = {}
 admin_join_msg_buffers = {}
 media_group_buffers = {}
 
+_channel_cache = {"items": [], "expires_at": 0.0}
+
 bot_app = None
 bot_loop = None
 
 # ------------------------------------------------------------------
 # Mongo Setup & Auto-TTL Index
 # ------------------------------------------------------------------
-client = MongoClient(MONGO_URI)
+client = MongoClient(
+    MONGO_URI,
+    maxPoolSize=50,
+    connectTimeoutMS=8000,
+    serverSelectionTimeoutMS=8000,
+    socketTimeoutMS=15000,
+)
 db = client["telegram_broadcast_bot"]
 channels_collection = db["active_channels"]
 mappings_collection = db["broadcast_mappings"]
@@ -85,8 +94,15 @@ users_collection = db["bot_users"]
 settings_collection = db["welcome_settings"]
 support_messages_collection = db["support_messages"]
 
-mappings_collection.create_index("created_at", expireAfterSeconds=604800)
-support_messages_collection.create_index([("user_id", 1), ("created_at", 1)])
+try:
+    mappings_collection.create_index("created_at", expireAfterSeconds=604800)
+    support_messages_collection.create_index([("user_id", 1), ("created_at", 1)])
+except Exception as e:
+    logger.warning(f"Mongo index warning: {e}")
+
+
+def invalidate_channel_cache():
+    _channel_cache["expires_at"] = 0.0
 
 
 def format_12h_time(dt):
@@ -296,6 +312,7 @@ def home():
     return "Karan Thakur Support System & Broadcast Bot is active 24x7!"
 
 
+@app.route("/miniapp/chats")
 @app.route("/chats-app")
 def chats_miniapp():
     return render_template("chats_miniapp.html")
@@ -620,7 +637,7 @@ def api_send_media(admin_user):
 
 def run_flask():
     port = int(os.environ.get("PORT", 8080))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port, threaded=True)
 
 
 def keep_alive():
@@ -629,23 +646,30 @@ def keep_alive():
 
 
 # ------------------------------------------------------------------
-# HELPER: Get Live Active Admin Channels Only (Removes Left/Kicked)
+# HELPER: Cached Parallel Live Active Admin Channels (Fast)
 # ------------------------------------------------------------------
-async def get_live_active_channels(bot):
-    all_channels = list(channels_collection.find({}))
-    valid_channels = []
+async def get_live_active_channels(bot, force_refresh=False):
+    now = time.monotonic()
+    if not force_refresh and _channel_cache["items"] and now < _channel_cache["expires_at"]:
+        return _channel_cache["items"]
 
-    for ch in all_channels:
+    all_channels = list(channels_collection.find({}))
+
+    async def _check_one(ch):
         ch_id = ch["chat_id"]
         try:
             member = await bot.get_chat_member(chat_id=ch_id, user_id=bot.id)
             if member.status in ("administrator", "creator"):
-                valid_channels.append(ch)
-            else:
-                channels_collection.delete_one({"chat_id": ch_id})
+                return ch
+            channels_collection.delete_one({"chat_id": ch_id})
         except Exception:
             channels_collection.delete_one({"chat_id": ch_id})
+        return None
 
+    checked = await asyncio.gather(*(_check_one(c) for c in all_channels))
+    valid_channels = [c for c in checked if c is not None]
+    _channel_cache["items"] = valid_channels
+    _channel_cache["expires_at"] = now + 20.0
     return valid_channels
 
 
@@ -823,7 +847,7 @@ async def safe_call(coro_factory, retries: int = 3):
             raise
         except Exception as e:
             logger.warning(f"Transient error: {e}. Retrying... (Attempt {attempt+1}/{retries})")
-            await asyncio.sleep(2)
+            await asyncio.sleep(1.0)
     return await coro_factory()
 
 
@@ -997,7 +1021,7 @@ async def deliver_custom_message_list(bot, target_chat_id, user_first_name, cust
                 elif msg_type == "voice":
                     await bot.send_voice(chat_id=target_chat_id, voice=file_id, caption=caption, caption_entities=entities, reply_markup=markup)
 
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.15)
         except Exception as e:
             logger.error(f"Error delivering custom message item: {e}")
 
@@ -1024,8 +1048,10 @@ async def track_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
             }},
             upsert=True,
         )
+        invalidate_channel_cache()
     elif new_status in ("left", "kicked", "member"):
         channels_collection.delete_one({"chat_id": chat.id})
+        invalidate_channel_cache()
 
 
 # ------------------------------------------------------------------
@@ -1102,6 +1128,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if ch:
             current_st = ch.get("auto_accept_enabled", True)
             channels_collection.update_one({"chat_id": ch_id}, {"$set": {"auto_accept_enabled": not current_st}})
+            invalidate_channel_cache()
             await show_join_request_channels_menu(query, context, is_edit=True)
         return
 
@@ -1111,6 +1138,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if ch:
             current_st = ch.get("welcome_enabled", True)
             channels_collection.update_one({"chat_id": ch_id}, {"$set": {"welcome_enabled": not current_st}})
+            invalidate_channel_cache()
             await show_welcome_channels_menu(query, context, is_edit=True)
         return
 
@@ -1120,6 +1148,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         if ch:
             current_st = ch.get("prediction_enabled", True)
             channels_collection.update_one({"chat_id": ch_id}, {"$set": {"prediction_enabled": not current_st}})
+            invalidate_channel_cache()
             await show_prediction_channels_menu(query, context, is_edit=True)
         return
 
@@ -1139,7 +1168,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 # Interactive Channel Selectors Helper Functions
 # ------------------------------------------------------------------
 async def show_join_request_channels_menu(target_obj, context, is_edit=False):
-    all_channels = await get_live_active_channels(context.bot)
+    all_channels = await get_live_active_channels(context.bot, force_refresh=is_edit)
     if not all_channels:
         msg = "⚠️ Kisi channel me bot Admin nahi hai!"
         if is_edit:
@@ -1169,7 +1198,7 @@ async def show_join_request_channels_menu(target_obj, context, is_edit=False):
 
 
 async def show_welcome_channels_menu(target_obj, context, is_edit=False):
-    all_channels = await get_live_active_channels(context.bot)
+    all_channels = await get_live_active_channels(context.bot, force_refresh=is_edit)
     if not all_channels:
         msg = "⚠️ Kisi channel me bot Admin nahi hai!"
         if is_edit:
@@ -1195,7 +1224,7 @@ async def show_welcome_channels_menu(target_obj, context, is_edit=False):
 
 
 async def show_prediction_channels_menu(target_obj, context, is_edit=False):
-    all_channels = await get_live_active_channels(context.bot)
+    all_channels = await get_live_active_channels(context.bot, force_refresh=is_edit)
     if not all_channels:
         msg = "⚠️ Kisi channel me bot Admin nahi hai!"
         if is_edit:
@@ -1389,6 +1418,7 @@ async def quiz_poll_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return True
             except Exception:
                 channels_collection.delete_one({"chat_id": ch_id})
+                invalidate_channel_cache()
                 return False
 
         results = await asyncio.gather(*(send_to_ch(ch) for ch in active_channels))
@@ -1399,7 +1429,7 @@ async def quiz_poll_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"{prefix_icon} {msg_type} broadcasted to {success}/{len(active_channels)} Selected Channels!")
 
     else:
-        all_users = list(users_collection.find({"user_id": {"$nin": ADMIN_USER_IDS}}))
+        all_users = list(users_collection.find({"user_id": {"$nin": ADMIN_USER_IDS}}, {"user_id": 1}))
         success = 0
         queue = asyncio.Queue()
 
@@ -1422,13 +1452,13 @@ async def quiz_poll_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         poll_kwargs["correct_option_id"] = correct_id
                     await context.bot.send_poll(**poll_kwargs)
                     success += 1
-                    await asyncio.sleep(0.03)
+                    await asyncio.sleep(0.015)
                 except Exception:
                     pass
                 finally:
                     queue.task_done()
 
-        workers = [asyncio.create_task(poll_worker()) for _ in range(12)]
+        workers = [asyncio.create_task(poll_worker()) for _ in range(20)]
         await queue.join()
         for w in workers:
             w.cancel()
@@ -1527,6 +1557,7 @@ async def dispatch_broadcast_with_markup(context: ContextTypes.DEFAULT_TYPE, adm
             except Exception as e:
                 logger.error(f"Failed to post in channel {ch_id}: {e}")
                 channels_collection.delete_one({"chat_id": ch_id})
+                invalidate_channel_cache()
             return None
 
         results = await asyncio.gather(*(dispatch_channel(ch) for ch in active_channels))
@@ -1545,9 +1576,10 @@ async def dispatch_broadcast_with_markup(context: ContextTypes.DEFAULT_TYPE, adm
         await context.bot.send_message(chat_id=admin_id, text=f"📢 Broadcast (With Buttons) sent to {len(sent_channels)}/{len(active_channels)} Selected Channels!")
 
     else:
-        all_users = list(users_collection.find({"user_id": {"$nin": ADMIN_USER_IDS}}))
+        all_users = list(users_collection.find({"user_id": {"$nin": ADMIN_USER_IDS}}, {"user_id": 1}))
         success = 0
         cleaned_users = 0
+        inactive_ids = []
         queue = asyncio.Queue()
 
         for u in all_users:
@@ -1563,19 +1595,22 @@ async def dispatch_broadcast_with_markup(context: ContextTypes.DEFAULT_TYPE, adm
                         override_text=override_text, override_caption=override_caption
                     )
                     success += 1
-                    await asyncio.sleep(0.03)
+                    await asyncio.sleep(0.015)
                 except (Forbidden, BadRequest):
-                    users_collection.delete_one({"user_id": u_id})
+                    inactive_ids.append(u_id)
                     cleaned_users += 1
                 except Exception as e:
                     logger.error(f"User broadcast failed for {u_id}: {e}")
                 finally:
                     queue.task_done()
 
-        workers = [asyncio.create_task(broadcast_worker()) for _ in range(15)]
+        workers = [asyncio.create_task(broadcast_worker()) for _ in range(20)]
         await queue.join()
         for w in workers:
             w.cancel()
+
+        if inactive_ids:
+            users_collection.delete_many({"user_id": {"$in": inactive_ids}})
 
         clean_msg = f" 🗑️ ({cleaned_users} Inactive users cleaned)" if cleaned_users > 0 else ""
         await context.bot.send_message(chat_id=admin_id, text=f"👥 Broadcast (With Buttons) sent to {success}/{len(all_users)} Users!{clean_msg}")
@@ -1585,7 +1620,7 @@ async def dispatch_broadcast_with_markup(context: ContextTypes.DEFAULT_TYPE, adm
 # MEDIA GROUP / ALBUM BATCH DISPATCH WORKER (UNIVERSAL INTACT)
 # ------------------------------------------------------------------
 async def process_media_group_buffer(media_group_id, context):
-    await asyncio.sleep(0.8)
+    await asyncio.sleep(0.45)
     msg_list = media_group_buffers.pop(media_group_id, [])
     if not msg_list:
         return
@@ -1655,22 +1690,39 @@ async def process_media_group_buffer(media_group_id, context):
         current_mode = admin_modes.get(user.id, "channel")
         if current_mode == "channel":
             active_channels = [ch for ch in (await get_live_active_channels(context.bot)) if ch.get("prediction_enabled", True) != False]
-            for ch in active_channels:
+
+            async def _send_ch_album(ch):
                 try:
                     await send_media_group_intact(context.bot, ch["chat_id"], msg_list)
                 except Exception as e:
                     logger.error(f"Failed to post album to channel {ch['chat_id']}: {e}")
+
+            await asyncio.gather(*(_send_ch_album(ch) for ch in active_channels))
             await context.bot.send_message(chat_id=user.id, text=f"📢 Album Broadcast sent to {len(active_channels)} Selected Channels!")
         else:
-            all_users = list(users_collection.find({"user_id": {"$nin": ADMIN_USER_IDS}}))
+            all_users = list(users_collection.find({"user_id": {"$nin": ADMIN_USER_IDS}}, {"user_id": 1}))
             success = 0
+            queue = asyncio.Queue()
             for u in all_users:
-                try:
-                    await send_media_group_intact(context.bot, u["user_id"], msg_list)
-                    success += 1
-                    await asyncio.sleep(0.05)
-                except Exception:
-                    pass
+                await queue.put(u["user_id"])
+
+            async def _album_worker():
+                nonlocal success
+                while not queue.empty():
+                    u_id = await queue.get()
+                    try:
+                        await send_media_group_intact(context.bot, u_id, msg_list)
+                        success += 1
+                        await asyncio.sleep(0.02)
+                    except Exception:
+                        pass
+                    finally:
+                        queue.task_done()
+
+            workers = [asyncio.create_task(_album_worker()) for _ in range(16)]
+            await queue.join()
+            for w in workers:
+                w.cancel()
             await context.bot.send_message(chat_id=user.id, text=f"👥 Album Broadcast sent to {success}/{len(all_users)} Users!")
 
 
@@ -1929,6 +1981,7 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             except Exception as e:
                 logger.error(f"Failed to post in channel {ch_id}: {e}")
                 channels_collection.delete_one({"chat_id": ch_id})
+                invalidate_channel_cache()
             return None
 
         results = await asyncio.gather(*(dispatch_channel(ch) for ch in active_channels))
@@ -1947,9 +2000,10 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
         await message.reply_text(f"📢 Broadcast sent to {len(sent_channels)}/{len(active_channels)} Selected Channels!")
 
     else:
-        all_users = list(users_collection.find({"user_id": {"$nin": ADMIN_USER_IDS}}))
+        all_users = list(users_collection.find({"user_id": {"$nin": ADMIN_USER_IDS}}, {"user_id": 1}))
         success = 0
         cleaned_users = 0
+        inactive_ids = []
         queue = asyncio.Queue()
 
         for u in all_users:
@@ -1962,19 +2016,22 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
                 try:
                     await send_clean_with_entities(context.bot, u_id, message)
                     success += 1
-                    await asyncio.sleep(0.03)
+                    await asyncio.sleep(0.015)
                 except (Forbidden, BadRequest):
-                    users_collection.delete_one({"user_id": u_id})
+                    inactive_ids.append(u_id)
                     cleaned_users += 1
                 except Exception as e:
                     logger.error(f"User broadcast failed for {u_id}: {e}")
                 finally:
                     queue.task_done()
 
-        workers = [asyncio.create_task(broadcast_worker()) for _ in range(15)]
+        workers = [asyncio.create_task(broadcast_worker()) for _ in range(20)]
         await queue.join()
         for w in workers:
             w.cancel()
+
+        if inactive_ids:
+            users_collection.delete_many({"user_id": {"$in": inactive_ids}})
 
         clean_msg = f" 🗑️ ({cleaned_users} Inactive users cleaned)" if cleaned_users > 0 else ""
         await message.reply_text(f"👥 Broadcast sent to {success}/{len(all_users)} Users!{clean_msg}")

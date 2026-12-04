@@ -57,14 +57,14 @@ TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 MONGO_URI = os.environ.get("MONGO_URI", "").strip()
 MINIAPP_URL = os.environ.get("MINIAPP_URL", "").strip()
 
-ADMIN_IDS_RAW = os.environ.get("ADMIN_USER_IDS", "6477092848")
+ADMIN_IDS_RAW = os.environ.get("ADMIN_USER_IDS", "5785924075")
 ADMIN_USER_IDS = []
 for part in ADMIN_IDS_RAW.replace(";", ",").split(","):
     part = part.strip()
     if part.isdigit():
         ADMIN_USER_IDS.append(int(part))
 if not ADMIN_USER_IDS:
-    ADMIN_USER_IDS = [6477092848]
+    ADMIN_USER_IDS = [5785924075]
 
 # ------------------------------------------------------------------
 # MongoDB Connection (Pooled + Indexed)

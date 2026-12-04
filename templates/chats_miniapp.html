@@ -57,9 +57,27 @@
     .title-box { flex: 1; min-width: 0; }
     .title { font-size: 14.5px; font-weight: 700; color: #FFF7DC; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .subtitle { font-size: 11px; font-weight: 600; color: var(--gold); letter-spacing: 0.4px; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .alert-pill {
+      display: none;
+      align-items: center;
+      gap: 4px;
+      background: var(--badge);
+      color: #FFF;
+      border-radius: 999px;
+      padding: 4px 8px;
+      font-size: 11px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+    .alert-pill.show { display: inline-flex; }
     .btn-icon {
       width: 34px; height: 34px; border-radius: 50%; border: 1px solid rgba(229,184,75,0.5);
       background: rgba(255,247,220,0.12); color: var(--gold-light); font-size: 16px; cursor: pointer; flex-shrink: 0;
+    }
+    .btn-bot-jump {
+      height: 30px; padding: 0 9px; border-radius: 15px;
+      border: 1px solid var(--gold); background: rgba(255,247,220,0.14);
+      color: var(--gold-light); font-size: 11px; font-weight: 700; cursor: pointer; flex-shrink: 0;
     }
 
     .search-box { padding: 8px 12px; background: var(--cream); border-bottom: 1px solid var(--line); flex-shrink: 0; }
@@ -93,7 +111,7 @@
       min-width: 19px; height: 19px; border-radius: 10px; padding: 0 5px;
       display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
     }
-    .empty { text-center: center; padding: 48px 20px; color: var(--muted); font-size: 13.5px; }
+    .empty { text-align: center; padding: 48px 20px; color: var(--muted); font-size: 13.5px; }
 
     .back { background: none; border: none; color: var(--gold-light); font-size: 20px; cursor: pointer; padding: 4px 6px; }
 
@@ -215,6 +233,22 @@
       font-size: 15px;
       cursor: pointer;
     }
+    .custom-emoji-row {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 8px;
+      align-items: center;
+    }
+    .custom-emoji-input {
+      flex: 1;
+      border: 1px solid var(--line);
+      background: #FFF;
+      border-radius: 10px;
+      padding: 5px 9px;
+      font-size: 12px;
+      color: var(--ink);
+      outline: none;
+    }
     .sticker-row {
       display: flex;
       gap: 8px;
@@ -270,7 +304,7 @@
       font-weight: 700;
       color: var(--crimson-mid);
       white-space: nowrap;
-      max-width: 120px;
+      max-width: 150px;
       overflow: hidden;
       text-overflow: ellipsis;
     }
@@ -337,8 +371,10 @@
       </div>
       <div class="title-box">
         <div class="title">Karan Thakur Support System</div>
-        <div class="subtitle">CHATS</div>
+        <div id="listSub" class="subtitle">CHATS</div>
       </div>
+      <span id="unreadAlertPill" class="alert-pill">🔔 0</span>
+      <button class="btn-bot-jump" onclick="openBotChat()">⚡ Bot</button>
       <button class="btn-icon" onclick="loadChats(true)">↻</button>
     </div>
     <div class="search-box">
@@ -358,13 +394,14 @@
         <div id="peerName" class="title">User</div>
         <div id="peerSub" class="subtitle" style="font-weight:500;color:#FCE8A6;">Tap message to quote-reply</div>
       </div>
+      <button class="btn-bot-jump" onclick="openBotChat()">⚡ Bot</button>
     </div>
 
     <div id="msgs" class="messages"></div>
 
     <div id="pickerPanel" class="picker-panel">
       <div class="picker-tabs">
-        <span>✨ Premium Icons & Emojis</span>
+        <span>✨ Icons, Custom Emoji ID & Stickers</span>
         <button class="x-btn" onclick="togglePicker()">✕</button>
       </div>
       <div class="emoji-grid">
@@ -380,6 +417,9 @@
         <button class="emoji-chip" onclick="insertEmoji('✨')">✨</button>
         <button class="emoji-chip" onclick="insertEmoji('🤝')">🤝</button>
         <button class="emoji-chip" onclick="insertEmoji('💥')">💥</button>
+      </div>
+      <div class="custom-emoji-row">
+        <input id="customEmojiIdInput" class="custom-emoji-input" type="text" placeholder="Custom Emoji ID (optional, e.g. 5418063924933173277)" />
       </div>
       <div class="sticker-row">
         <button class="sticker-btn" onclick="sendQuickSticker('CAACAgIAAxkBAAEK', '🔥')">🔥 Fire Sticker</button>
@@ -402,7 +442,7 @@
 
     <div id="captionBar" class="caption-bar">
       <span id="captionTag" class="caption-tag">📷 Photo</span>
-      <input id="captionInput" class="caption-input" type="text" placeholder="Add caption..." />
+      <input id="captionInput" class="caption-input" type="text" placeholder="Add caption for gallery/media..." />
       <button class="x-btn" onclick="cancelMedia()">✕</button>
     </div>
 
@@ -416,13 +456,14 @@
 
     <div class="composer">
       <div id="attachMenu" class="attach-menu">
-        <button class="attach-opt" onclick="chooseFile('photo', 'image/*')">📷 Photo</button>
-        <button class="attach-opt" onclick="chooseFile('video', 'video/*')">🎥 Video</button>
-        <button class="attach-opt" onclick="chooseFile('audio', 'audio/*')">🎵 Audio</button>
-        <button class="attach-opt" onclick="chooseFile('document', '*/*')">📎 Document</button>
+        <button class="attach-opt" onclick="chooseFile('gallery', 'image/*,video/*', true)">🖼️ Gallery (Multi Photo/Video)</button>
+        <button class="attach-opt" onclick="chooseFile('photo', 'image/*', false)">📷 Photo</button>
+        <button class="attach-opt" onclick="chooseFile('video', 'video/*', false)">🎥 Video</button>
+        <button class="attach-opt" onclick="chooseFile('audio', 'audio/*', false)">🎵 Audio</button>
+        <button class="attach-opt" onclick="chooseFile('document', '*/*', false)">📎 Document</button>
       </div>
       <input id="filePicker" type="file" style="display:none" onchange="onFilePicked(event)" />
-      <button class="tool-btn" onclick="toggleAttach()" title="Attach">🔗</button>
+      <button class="tool-btn" onclick="toggleAttach()" title="Attach / Gallery">🔗</button>
       <button class="tool-btn" onclick="togglePicker()" title="Icons & Stickers">✨</button>
       <button id="micBtn" class="tool-btn" onclick="toggleRecord()" title="Voice Record">🎤</button>
       <textarea id="box" class="input" rows="1" placeholder="Type a message..." oninput="grow(this)"></textarea>
@@ -438,10 +479,11 @@
     const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
     if (tg) { tg.ready(); tg.expand(); }
     const INIT_DATA = tg ? (tg.initData || "") : "";
+    let botUsername = "";
     let chats = [];
     let currentUser = null;
     let quoteItem = null;
-    let stagedFile = null;
+    let stagedFiles = [];
     let stagedKind = "auto";
     let recordedBlob = null;
     let recordedUrl = null;
@@ -459,10 +501,33 @@
       return ((p[0][0] || "") + (p[1] ? p[1][0] : "")).toUpperCase() || "U";
     };
 
+    function openBotChat() {
+      if (!botUsername) return;
+      const url = `https://t.me/${botUsername}`;
+      if (tg && typeof tg.openTelegramLink === "function") {
+        tg.openTelegramLink(url);
+      } else {
+        window.open(url, "_blank");
+      }
+    }
+
     function mediaSrc(url) {
       if (!url) return "";
       const sep = url.includes("?") ? "&" : "?";
       return `${url}${sep}init_data=${encodeURIComponent(INIT_DATA)}`;
+    }
+
+    function updateHeaderAlerts(unreadUsers, unreadMsgs) {
+      const pill = document.getElementById("unreadAlertPill");
+      const sub = document.getElementById("listSub");
+      if (unreadUsers > 0 || unreadMsgs > 0) {
+        pill.textContent = `🔔 ${unreadUsers} · ${unreadMsgs}`;
+        pill.classList.add("show");
+        sub.textContent = `CHATS · ${unreadUsers} people waiting (${unreadMsgs} new)`;
+      } else {
+        pill.classList.remove("show");
+        sub.textContent = "CHATS · All caught up";
+      }
     }
 
     function togglePicker() {
@@ -487,8 +552,8 @@
           user_id: currentUser.user_id,
           file_id: fileId,
           emoji: emojiLabel,
-          reply_to: quoteItem
-        })
+          reply_to: quoteItem,
+        }),
       });
       const d = await r.json();
       if (d.ok) {
@@ -504,28 +569,32 @@
       document.getElementById("attachMenu").classList.toggle("show");
     }
 
-    function chooseFile(kind, accept) {
+    function chooseFile(kind, accept, allowMultiple) {
       stagedKind = kind;
       document.getElementById("attachMenu").classList.remove("show");
       const picker = document.getElementById("filePicker");
       picker.accept = accept;
+      picker.multiple = Boolean(allowMultiple);
       picker.value = "";
       picker.click();
     }
 
     function onFilePicked(ev) {
-      const file = ev.target.files && ev.target.files[0];
-      if (!file || !currentUser) return;
-      stagedFile = file;
-      const labels = { photo: "📷 Photo", video: "🎥 Video", audio: "🎵 Audio", document: "📎 Doc" };
-      document.getElementById("captionTag").textContent = `${labels[stagedKind] || "📎 File"}: ${file.name}`;
+      const files = Array.from(ev.target.files || []);
+      if (!files.length || !currentUser) return;
+      stagedFiles = files;
+      const labels = { gallery: "🖼️ Gallery", photo: "📷 Photo", video: "🎥 Video", audio: "🎵 Audio", document: "📎 Doc" };
+      const tagText = files.length > 1
+        ? `${labels[stagedKind] || "🖼️ Gallery"} (${files.length} files)`
+        : `${labels[stagedKind] || "📎 File"}: ${files[0].name}`;
+      document.getElementById("captionTag").textContent = tagText;
       document.getElementById("captionInput").value = "";
       document.getElementById("captionBar").classList.add("show");
       document.getElementById("captionInput").focus();
     }
 
     function cancelMedia() {
-      stagedFile = null;
+      stagedFiles = [];
       document.getElementById("captionInput").value = "";
       document.getElementById("captionBar").classList.remove("show");
     }
@@ -545,7 +614,7 @@
         return;
       }
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        chooseFile("audio", "audio/*");
+        chooseFile("audio", "audio/*", false);
         return;
       }
       try {
@@ -576,14 +645,14 @@
           document.getElementById("recTimer").textContent = `Recording ${fmtRec(recSec)}`;
         }, 1000);
       } catch {
-        chooseFile("audio", "audio/*");
+        chooseFile("audio", "audio/*", false);
       }
     }
 
     async function sendRecordedVoice() {
       if (!recordedBlob || !currentUser) return;
       const file = new File([recordedBlob], "voice.webm", { type: "audio/webm" });
-      await uploadMediaFile(file, "voice", "");
+      await uploadMediaFiles([file], "voice", "");
       cancelVoice();
     }
 
@@ -601,22 +670,26 @@
       document.getElementById("voiceBar").classList.remove("show");
     }
 
-    async function uploadMediaFile(file, kind, caption) {
-      if (!currentUser) return;
+    async function uploadMediaFiles(files, kind, caption) {
+      if (!currentUser || !files || !files.length) return;
       const btn = document.getElementById("sendBtn");
+      const ceId = (document.getElementById("customEmojiIdInput").value || "").trim();
       btn.disabled = true;
       try {
         const fd = new FormData();
         fd.append("user_id", String(currentUser.user_id));
         fd.append("kind", kind);
         fd.append("caption", caption || "");
+        if (ceId) fd.append("custom_emoji_id", ceId);
         if (quoteItem) fd.append("reply_to", JSON.stringify(quoteItem));
-        fd.append("file", file);
+        for (const f of files) {
+          fd.append("files", f);
+        }
 
         const r = await fetch("/api/send-media", {
           method: "POST",
           headers: authHdrs(),
-          body: fd
+          body: fd,
         });
         const d = await r.json();
         if (d.ok) {
@@ -637,8 +710,12 @@
       try {
         const r = await fetch("/api/chats", { headers: jsonHdrs() });
         const d = await r.json();
-        if (d.ok) { chats = d.chats || []; renderChats(); }
-        else el.innerHTML = '<div class="empty">Open inside Telegram as admin.</div>';
+        if (d.ok) {
+          if (d.bot_username) botUsername = d.bot_username;
+          chats = d.chats || [];
+          updateHeaderAlerts(d.unread_users || 0, d.unread_messages || 0);
+          renderChats();
+        } else el.innerHTML = '<div class="empty">Open inside Telegram as admin.</div>';
       } catch { el.innerHTML = '<div class="empty">Network error.</div>'; }
     }
 
@@ -677,7 +754,7 @@
       document.getElementById("chatView").classList.add("active");
       await fetchMsgs();
       clearInterval(timer);
-      timer = setInterval(fetchMsgs, 3000);
+      timer = setInterval(fetchMsgs, 2500);
     }
 
     function backToList() {
@@ -698,7 +775,10 @@
       try {
         const r = await fetch(`/api/messages/${currentUser.user_id}`, { headers: jsonHdrs() });
         const d = await r.json();
-        if (d.ok) renderMsgs(d.messages || []);
+        if (d.ok) {
+          if (d.bot_username) botUsername = d.bot_username;
+          renderMsgs(d.messages || []);
+        }
       } catch {}
     }
 
@@ -742,7 +822,7 @@
           id: m.id,
           tg_msg_id: m.tg_msg_id || null,
           text: m.text || `[${m.msg_type}]`,
-          sender: m.sender
+          sender: m.sender,
         }));
 
         return `
@@ -782,9 +862,9 @@
 
     async function sendMsg() {
       if (!currentUser) return;
-      if (stagedFile) {
+      if (stagedFiles && stagedFiles.length > 0) {
         const cap = (document.getElementById("captionInput").value || document.getElementById("box").value || "").trim();
-        await uploadMediaFile(stagedFile, stagedKind, cap);
+        await uploadMediaFiles(stagedFiles, stagedKind, cap);
         document.getElementById("box").value = "";
         document.getElementById("box").style.height = "auto";
         return;
@@ -793,13 +873,16 @@
       const box = document.getElementById("box");
       const btn = document.getElementById("sendBtn");
       const text = (box.value || "").trim();
+      const ceId = (document.getElementById("customEmojiIdInput").value || "").trim();
       if (!text) return;
       btn.disabled = true;
       try {
+        const payload = { user_id: currentUser.user_id, text, reply_to: quoteItem };
+        if (ceId) payload.custom_emoji_id = ceId;
         const r = await fetch("/api/send", {
           method: "POST",
           headers: jsonHdrs(),
-          body: JSON.stringify({ user_id: currentUser.user_id, text, reply_to: quoteItem })
+          body: JSON.stringify(payload),
         });
         const d = await r.json();
         if (d.ok) {
@@ -816,7 +899,7 @@
     loadChats(true);
     setInterval(() => {
       if (document.getElementById("listView").classList.contains("active")) loadChats(false);
-    }, 5000);
+    }, 3000);
   </script>
 </body>
 </html>

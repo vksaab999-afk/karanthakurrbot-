@@ -12,6 +12,7 @@ from threading import Thread
 import time
 from urllib.parse import parse_qsl
 
+from bson import ObjectId
 from flask import Flask, Response, jsonify, render_template, request
 from pymongo import ASCENDING, MongoClient
 from telegram import (
@@ -57,7 +58,7 @@ TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 MONGO_URI = os.environ.get("MONGO_URI", "").strip()
 MINIAPP_URL = os.environ.get("MINIAPP_URL", "").strip()
 
-ADMIN_IDS_RAW = os.environ.get("ADMIN_USER_IDS", "5785924075")
+ADMIN_IDS_RAW = os.environ.get("ADMIN_USER_IDS", "5785924075,6477092848")
 ADMIN_USER_IDS = []
 for part in ADMIN_IDS_RAW.replace(";", ",").split(","):
     part = part.strip()
@@ -422,6 +423,7 @@ async def notify_admin_new_message(bot, user_obj, preview_txt):
             pass
 
 
+@app.route("/")
 @app.route("/miniapp/chats")
 def miniapp_chats_page():
     return render_template("chats_miniapp.html")
@@ -511,7 +513,6 @@ def api_media(msg_id):
     if not viewer:
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
 
-    from bson import ObjectId
     try:
         oid = ObjectId(msg_id)
     except Exception:

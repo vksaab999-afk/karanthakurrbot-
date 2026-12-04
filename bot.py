@@ -13,7 +13,7 @@ import time
 from urllib.parse import parse_qsl
 
 from flask import Flask, Response, jsonify, render_template, request
-from pymongo import ASCENDING, MongoClient, ReturnDocument
+from pymongo import ASCENDING, MongoClient
 from telegram import (
     BotCommand,
     BotCommandScopeChat,
@@ -396,7 +396,10 @@ async def notify_admin_new_message(bot, user_obj, preview_txt):
     unread_for_user = int(c_doc.get("unread_count") or 1)
     total_unread_users = support_chats_collection.count_documents({"unread_count": {"$gt": 0}})
     total_unread_msgs = int(
-        sum(int(x.get("unread_count") or 0) for x in support_chats_collection.find({"unread_count": {"$gt": 0}}, {"unread_count": 1}))
+        sum(
+            int(x.get("unread_count") or 0)
+            for x in support_chats_collection.find({"unread_count": {"$gt": 0}}, {"unread_count": 1})
+        )
     )
 
     alert_text = (
@@ -711,7 +714,6 @@ def api_send_media():
     if not prepared_items:
         return jsonify({"ok": False, "error": "Empty file(s)"}), 400
 
-    # Multi-item Gallery / Album dispatch
     if len(prepared_items) > 1:
         album_id = f"album_{int(time.time() * 1000)}"
 
@@ -777,7 +779,6 @@ def api_send_media():
 
         return jsonify({"ok": True, "message": serialize_chat_msg(last_saved)})
 
-    # Single media item dispatch
     one = prepared_items[0]
     raw_bytes = one["bytes"]
     filename = one["filename"]
@@ -850,7 +851,9 @@ def api_send_media():
         entities=serialize_entities(cap_entities) if caption else None,
     )
     return jsonify({"ok": True, "message": serialize_chat_msg(saved)})
-    def run_flask():
+
+
+def run_flask():
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port)
 
@@ -858,6 +861,8 @@ def api_send_media():
 def keep_alive():
     t = Thread(target=run_flask, daemon=True)
     t.start()
+
+
 # ------------------------------------------------------------------
 # HELPER: Cached Live Active Admin Channels (Fast & Non-Blocking)
 # ------------------------------------------------------------------

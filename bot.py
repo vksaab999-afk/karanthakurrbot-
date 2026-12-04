@@ -73,7 +73,10 @@ if not MONGO_URI:
     raise RuntimeError("MONGO_URI environment variable missing!")
 
 client = MongoClient(MONGO_URI, maxPoolSize=50, serverSelectionTimeoutMS=8000)
-db = client.get_default_database()
+try:
+    db = client.get_default_database()
+except Exception:
+    db = client["karanthakurrbot"]
 
 channels_collection = db["channels"]
 users_collection = db["users"]
